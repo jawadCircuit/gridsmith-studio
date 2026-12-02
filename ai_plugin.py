@@ -175,7 +175,7 @@ class AIPlugin:
         base = self.config.effective_base_url()
         if not base:
             raise AIPluginError("A Base URL is required for this provider.")
-        kwargs: dict[str, Any] = {"api_key": key or "local", "timeout": self.config.timeout_seconds}
+        kwargs: dict[str, Any] = {"api_key": key or "local", "timeout": self.config.timeout_seconds, "max_retries": 1}
         kwargs["base_url"] = base
         return OpenAI(**kwargs)
 

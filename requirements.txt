@@ -1,4 +1,4 @@
-# SheetForge Pinnacle - pinned offline dependency set (Python 3.12, Windows x64)
+# Gridsmith Studio - pinned offline dependency set (Python 3.12, Windows x64)
 customtkinter==5.2.2
 tkinterdnd2==0.4.4.1
 matplotlib==3.9.2
@@ -12,6 +12,7 @@ rapidfuzz==3.10.1
 python-dateutil==2.9.0.post0
 phonenumbers==8.13.47
 openai==1.54.4
+httpx==0.27.2
 Pillow==10.4.0
 ftfy==6.3.0
 formulas==1.2.10

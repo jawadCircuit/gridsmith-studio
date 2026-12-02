@@ -163,6 +163,7 @@ Logs are written to `build_log.txt` and `build_error.txt` in the project root.
 - **EXE exits immediately on a full C: drive** - the one-file runtime unpacks to `D:\Gridsmith-Studio\.cache\runtime`, never to C:. Keep that folder on the D: drive and leave ~500 MB free. The `_MEIxxxx` subfolder is removed when the app exits normally.
 - **Antivirus blocks the EXE** - allow-list `dist\Gridsmith_Studio.exe`; unsigned one-file PyInstaller executables are sometimes flagged heuristically.
 - **`tkdnd` missing at runtime** - rebuild; the spec uses `collect_all("tkinterdnd2")` so the native `tkdnd` folder ships with the app.
+- **`Client.__init__() got an unexpected keyword argument 'proxies'`** - an incompatible `httpx` version. Install the pinned set: `python -m pip install -r requirements.txt`. The pin is `httpx==0.27.2` (OpenAI SDK 1.54 does not support httpx 0.28+).
 - **`ModuleNotFoundError: formulas` / `xlcalculator`** - optional engines; they are not required by the shipped spec. Only `requirements.txt` packages are needed.
 
 ---
