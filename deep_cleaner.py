@@ -48,6 +48,21 @@ NAME_HINT_RE = re.compile(r"(full[ _-]?name|customer[ _-]?name|employee[ _-]?nam
 ADDRESS_HINT_RE = re.compile(r"(address|street)", re.I)
 ID_HINT_RE = re.compile(r"(^id$|_id$|invoice|order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|account[ _-]?(no|num))", re.I)
 NUMERIC_HINT_RE = re.compile(r"(amount|price|revenue|cost|unit|qty|quantity|salary|tax|total|discount|score|age|value|balance|weight|height|margin|profit|spend|budget|rate)", re.I)
+NULL_TOKENS = {
+    "nan", "none", "null", "nil", "n/a", "na", "n.a.", "#n/a", "<na>",
+    "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity",
+    "undefined", "missing",
+}
+EXCEL_ERROR_RE = re.compile(r"^#(?:VALUE!|REF!|DIV/0!|N/A|NAME\?|NULL!|NUM!|SPILL!|CALC!)$", re.I)
+FORMULA_INJECTION_RE = re.compile(
+    r"(?i)(\bcmd\s*\||\|\s*['\"]?\s*/c\s|\bpowershell\b|\bdde\b|"
+    r"\bexec\s*\(|\bwebservice\s*\(|\bhyperlink\s*\(\s*['\"]?\s*(?:https?|ftp)://|"
+    r"\|\s*[\w.-]+\s*!|[A-Za-z0-9_]\s*!\s*a0\b)"
+)
+RELATIVE_DATE_DAYS = {
+    "today": 0, "yesterday": -1, "tomorrow": 1,
+    "day before yesterday": -2, "day after tomorrow": 2,
+}
 CATEGORY_HINT_RE = re.compile(r"(company|organization|organisation|city|town|country|department|division|region|state|province|status|category|vendor|supplier|segment|industry)", re.I)
 
 ACRONYMS = {
@@ -105,16 +120,26 @@ class CleanOptions:
     phone_region: str = "US"
     day_first: str = "auto"
     date_format: str = "YYYY-MM-DD"
+    clear_error_values: bool = True
+    drop_summary_rows: bool = True
+    fuzzy_row_dedupe: bool = True
+    merge_duplicate_blanks: bool = True
 
     @classmethod
     def preset(cls, intensity: str, **overrides):
         intensity = (intensity or "Balanced").title()
         if intensity == "Safe":
-            values = dict(fuzzy_threshold=92.0, restore_hardcoded=False, fill_merged_groups=False)
+            values = dict(fuzzy_threshold=92.0, restore_hardcoded=False, fill_merged_groups=False,
+                          fuzzy_row_dedupe=False, drop_summary_rows=False,
+                          merge_duplicate_blanks=False)
         elif intensity == "Aggressive":
-            values = dict(fuzzy_threshold=84.0, restore_hardcoded=True, fill_merged_groups=True)
+            values = dict(fuzzy_threshold=84.0, restore_hardcoded=True, fill_merged_groups=True,
+                          fuzzy_row_dedupe=True, drop_summary_rows=True,
+                          merge_duplicate_blanks=True)
         else:
-            values = dict(fuzzy_threshold=88.0, restore_hardcoded=False, fill_merged_groups=True)
+            values = dict(fuzzy_threshold=88.0, restore_hardcoded=False, fill_merged_groups=True,
+                          fuzzy_row_dedupe=True, drop_summary_rows=True,
+                          merge_duplicate_blanks=True)
         values.update(overrides)
         return cls(intensity=intensity, **values)
 
@@ -340,59 +365,203 @@ def _safe_float(value: Any) -> Optional[float]:
         return None
 
 
-def parse_numeric(value: Any):
-    """Return (number, unit, is_percent) while handling currency and accounting formats."""
-    if value is None or isinstance(value, bool):
-        return None, "", False
-    if isinstance(value, (int, float)):
-        return float(value), "", False
-    text = clean_text(value)
-    if not text or not re.search(r"\d", text):
-        return None, "", False
-    negative_parens = text.startswith("(") and text.endswith(")")
-    is_percent = "%" in text or "percent" in text.lower()
-    if negative_parens:
-        text = text[1:-1].strip()
-    text = re.sub(r"(?i)\b(USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|AED|SAR|BRL|MXN)\b", "", text)
-    text = text.replace("$", "").replace("\u20ac", "").replace("\u00a3", "").replace("\u20b9", "").replace("\u00a5", "")
-    text = text.replace("\u00a0", " ").strip()
-    unit = ""
-    if re.search(r"%|\bpercent\b", text, re.I):
-        text = re.sub(r"%|\bpercent\b", "", text, flags=re.I).strip()
-        unit = "%"
-    m = re.match(r"^([+\-]?\s*[\d][\d,\.\s]*)(?:\s*([A-Za-z][A-Za-z0-9./ ]{0,14}))?$", text)
-    if not m:
-        m2 = re.match(r"^([A-Za-z]{1,8})\s*([+\-]?[\d][\d,\.]*)$", text)
-        if m2:
-            unit = m2.group(1)
-            text = m2.group(2)
-        else:
-            return None, "", False
-    else:
-        text = m.group(1)
-        if m.group(2):
-            unit = m.group(2).strip()
-    text = re.sub(r"\s", "", text)
-    if "," in text and "." in text:
-        if text.rfind(",") > text.rfind("."):
-            text = text.replace(".", "").replace(",", ".")
-        else:
-            text = text.replace(",", "")
-    elif "," in text:
-        if text.count(",") == 1 and len(text.rsplit(",", 1)[1]) <= 2:
-            text = text.replace(",", ".")
-        else:
-            text = text.replace(",", "")
-    try:
-        number = float(Decimal(text))
-    except (InvalidOperation, ValueError):
-        return None, "", False
-    if negative_parens:
-        number = -abs(number)
-    if unit.lower() in {"kg", "kgs", "lb", "lbs", "g", "mg", "m", "cm", "mm", "km", "ft", "in", "l", "ml", "unit", "units", "pcs"}:
-        unit = unit.lower()
-    return number, unit, is_percent
+NUMBER_WORDS = {
+ "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+ "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+ "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+ "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+ "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+ "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+ "ninety": 90, "dozen": 12, "half": 0.5, "quarter": 0.25,
+ "couple": 2, "hundred": 100, "thousand": 1000, "million": 1000000,
+}
+NUMBER_SCALES = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
 
+def null_token(value: Any) -> bool:
+ """True when a value is a disguised null such as NaN, inf, NONE, or n/a."""
+ if value is None:
+  return True
+ if isinstance(value, float):
+  return not math.isfinite(value)
+ if isinstance(value, str):
+  return value.strip().lower() in NULL_TOKENS
+ return False
+
+def _word_to_number(value: Any):
+ """Convert spelled numbers such as 'five', 'twenty five', or 'a dozen'."""
+ if not isinstance(value, str):
+  return None
+ text = re.sub(r"(?i)^\s*(?:about|approx\.?|approximately|around|~)\s+", "", clean_text(value))
+ text = text.lower().replace(" and ", " ").replace("-", " ").strip()
+ if not text:
+  return None
+ text = re.sub(r"\ba (?=dozen|hundred|thousand|million|couple)", "one ", text)
+ words = text.split()
+ if not words or any(w not in NUMBER_WORDS for w in words):
+  return None
+ total = 0.0
+ current = 0.0
+ for w in words:
+  n = NUMBER_WORDS[w]
+  if w in NUMBER_SCALES:
+   current = (current or 1.0) * NUMBER_SCALES[w]
+   if w in ("thousand", "million"):
+    total += current
+    current = 0.0
+  else:
+   current += n
+ result = total + current
+ return result if result or len(words) == 1 else None
+
+def _as_clean_number(value):
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def parse_numeric(value: Any):
+ """Return (number, unit, is_percent) while handling currency, accounting,
+ spelled numbers, and hidden-not-null tokens."""
+ if value is None or isinstance(value, bool):
+  return None, "", False
+ if isinstance(value, (int, float)):
+  number = float(value)
+  return (number, "", False) if math.isfinite(number) else (None, "", False)
+ text = clean_text(value)
+ if not text or not re.search(r"\d|[A-Za-z]", text):
+  return None, "", False
+ spelled = _word_to_number(text)
+ if spelled is not None:
+  return spelled, "", False
+ negative_parens = text.startswith("(") and text.endswith(")")
+ is_percent = "%" in text or "percent" in text.lower()
+ if negative_parens:
+  text = text[1:-1].strip()
+ text = re.sub(r"(?i)\b(USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|AED|SAR|BRL|MXN)\b", "", text)
+ text = text.replace("$", "").replace("\u20ac", "").replace("\u00a3", "").replace("\u20b9", "").replace("\u00a5", "")
+ text = text.replace("\u00a0", " ").strip()
+ unit = ""
+ if re.search(r"%|\bpercent\b", text, re.I):
+  text = re.sub(r"%|\bpercent\b", "", text, flags=re.I).strip()
+  unit = "%"
+ m = re.match(r"^([+\-]?\s*[\d][\d,\.\s]*)(?:\s*([A-Za-z][A-Za-z0-9./ ]{0,14}))?$", text)
+ if not m:
+  m2 = re.match(r"^([A-Za-z]{1,8})\s*([+\-]?[\d][\d,\.]*)$", text)
+  if not m2:
+   return None, "", False
+  unit = m2.group(1)
+  text = m2.group(2)
+ else:
+  text = m.group(1)
+  if m.group(2):
+   unit = m.group(2).strip()
+ text = re.sub(r"\s", "", text)
+ if "," in text and "." in text:
+  if text.rfind(",") > text.rfind("."):
+   text = text.replace(".", "").replace(",", ".")
+  else:
+   text = text.replace(",", "")
+ elif "," in text:
+  if text.count(",") == 1 and len(text.rsplit(",", 1)[1]) <= 2:
+   text = text.replace(",", ".")
+  else:
+   text = text.replace(",", "")
+ try:
+  number = float(Decimal(text))
+ except (InvalidOperation, ValueError):
+  return None, "", False
+ if negative_parens:
+  number = -abs(number)
+ if not math.isfinite(number):
+  return None, "", False
+ if unit.lower() in {"kg", "kgs", "lb", "lbs", "g", "mg", "m", "cm", "mm", "km", "ft", "in", "l", "ml", "unit", "units", "pcs"}:
+  unit = unit.lower()
+ return number, unit, is_percent
+
+
+def _robust_days_in_month(year, month):
+    if month == 2:
+        return 29 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 28
+    return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+
+def robust_parse_date(value, dayfirst=None):
+    """Return (date, fmt, ambiguous, invalid). Handles serials, relative words,
+    impossible dates, and column-level day/month order."""
+    if value is None or isinstance(value, bool):
+        return None, "", False, False
+    if isinstance(value, _dt.datetime):
+        return value.date(), "datetime", False, False
+    if isinstance(value, _dt.date):
+        return value, "date", False, False
+    if isinstance(value, (int, float)):
+        if 20000 <= float(value) <= 80000:
+            try:
+                from openpyxl.utils.datetime import from_excel
+                result = from_excel(float(value))
+                if isinstance(result, _dt.datetime):
+                    result = result.date()
+                return result, "excel_serial", False, False
+            except Exception:
+                return None, "", False, False
+        return None, "", False, False
+    if isinstance(value, str) and value.strip().startswith("="):
+        return None, "", False, False
+    text = clean_text(value)
+    if not text:
+        return None, "", False, False
+    if EXCEL_ERROR_RE.match(text.strip()):
+        return None, "", False, False
+    low = text.lower().strip()
+    rel = {"today": 0, "yesterday": -1, "tomorrow": 1,
+           "day before yesterday": -2, "day after tomorrow": 2}
+    if low in rel:
+        return _dt.date.today() + _dt.timedelta(days=rel[low]), "relative", False, False
+    text = re.sub(r"(?i)\s+(?:at\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?$", "", text).strip()
+    m = re.match(r"^\s*(\d{1,2})\s*([/.\-])\s*(\d{1,2})\s*\2\s*(\d{2,4})(?:\s+.*)?$", text)
+    if m:
+        first, second, year_text = int(m.group(1)), int(m.group(3)), int(m.group(4))
+        year = year_text + 2000 if year_text < 100 else year_text
+        ambiguous = bool(first <= 12 and second <= 12 and dayfirst is True)
+        if first > 12 and second > 12:
+            return None, "", False, True
+        if first > 12:
+            day, month = first, second
+        elif second > 12:
+            month, day = first, second
+        elif dayfirst is not True and first <= 12 and second <= 12:
+            month, day = first, second
+        else:
+            day, month = first, second
+        if not (1 <= month <= 12) or not (1 <= day <= 31):
+            return None, "", ambiguous, True
+        if day > _robust_days_in_month(year, month):
+            return None, "", ambiguous, True
+        return _dt.date(year, month, day), "numeric", ambiguous, False
+    if re.match(r"^\s*\d{5}(?:\.0+)?\s*$", text):
+        try:
+            from openpyxl.utils.datetime import from_excel
+            result = from_excel(float(text))
+            if isinstance(result, _dt.datetime):
+                result = result.date()
+            return result, "excel_serial", False, False
+        except Exception:
+            pass
+    for fmt in DATE_FORMATS:
+        try:
+            parsed = _dt.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if 1900 <= parsed.year <= 2200:
+            return parsed.date(), fmt, False, False
+    try:
+        from dateutil import parser as date_parser
+        parsed = date_parser.parse(text, fuzzy=False, dayfirst=True)
+        if 1900 <= parsed.year <= 2200:
+            return parsed.date(), "dateutil", False, False
+        return None, "", False, True
+    except Exception:
+        looks_like_date = bool(re.search(r"(?i)\d{1,4}\s*[/.\-]\s*\d{1,2}|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", text))
+        return None, "", False, looks_like_date
 
 def _date_evidence_dayfirst(values: Iterable[Any]) -> Optional[bool]:
     evidence = False
@@ -729,6 +898,17 @@ class DeepCleaner:
         progress(12, "Normalising whitespace, encodings, and cell values...")
         profiles = self._clean_cells(ws, after_df, audits, progress)
         after_df = after_df.drop(columns=[c for c in after_df.columns if after_df[c].apply(_is_blank).all()])
+        progress(44, "Dropping summary and total rows...")
+        if self.options.drop_summary_rows and len(after_df) > 1:
+            after_df, dropped_summary = self._drop_summary_rows(ws, after_df)
+            if dropped_summary:
+                structural.append(f"Dropped {dropped_summary} TOTAL/SUBTOTAL summary row(s)")
+        progress(46, "Merging duplicate records...")
+        if self.options.merge_duplicate_blanks and len(after_df) > 1:
+            before_merge = len(after_df)
+            after_df, merged_rows = self._merge_duplicate_rows(ws, after_df, audits)
+            if before_merge != len(after_df):
+                structural.append(f"Merged {before_merge - len(after_df)} duplicate row(s) sharing an identity key")
         progress(48, "Removing exact duplicate rows...")
         if self.options.exact_dedupe and len(after_df) > 1:
             before_dedup = len(after_df)
@@ -736,6 +916,12 @@ class DeepCleaner:
             audits.extend(duplicate_audits)
             if before_dedup != len(after_df):
                 structural.append(f"Removed {before_dedup - len(after_df)} exact duplicate row(s)")
+        progress(52, "Removing near-duplicate rows...")
+        if self.options.fuzzy_row_dedupe and len(after_df) > 1:
+            before_fuzzy = len(after_df)
+            after_df, fuzzy_rows = self._fuzzy_row_dedupe(ws, after_df, audits, profiles)
+            if before_fuzzy != len(after_df):
+                structural.append(f"Removed {before_fuzzy - len(after_df)} near-duplicate row(s)")
         progress(58, "Clustering near-duplicate categories...")
         if self.options.fuzzy_dedupe and len(after_df) > 1:
             fuzzy_audits = self._fuzzy_categories(ws, after_df, profiles)
@@ -786,9 +972,40 @@ class DeepCleaner:
             header_text = str(header)
             profile = ColumnProfile(name=header, non_null=int(series.notna().sum()), missing=int(series.isna().sum()), unique=int(series.nunique(dropna=True)))
             profiles[header] = profile
+            # --- pass 1: kill disguised nulls, spreadsheet errors, and injection payloads ---
+            for idx, value in series.items():
+                if isinstance(value, float) and not math.isfinite(value):
+                    df.at[idx, header] = None
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", value, "BLANK", "Disguised null cleared", "Null", "warning", "NaN/inf converted to a true blank cell"))
+                    continue
+                if not isinstance(value, str):
+                    continue
+                text = clean_text(value)
+                if not text:
+                    if value != "":
+                        df.at[idx, header] = None
+                    continue
+                dangerous = bool(FORMULA_INJECTION_RE.search(text)) and (
+                    "|" in text or bool(re.search(r"(?i)\b(cmd|powershell|dde|exec|webservice)\b", text))
+                )
+                if dangerous:
+                    df.at[idx, header] = None
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", value, "BLANK", "Formula injection removed", "Security", "critical", "DDE/shell payload deleted - no live formula left in the cell"))
+                    continue
+                if self.options.clear_error_values and EXCEL_ERROR_RE.match(text.strip()):
+                    df.at[idx, header] = None
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", value, "BLANK", "Spreadsheet error cleared", "Formula", "critical", f"{text} is a cached formula error - the calculation is broken"))
+                    continue
+                if text.strip().lower() in NULL_TOKENS:
+                    df.at[idx, header] = None
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", value, "BLANK", "Disguised null cleared", "Null", "warning", "NaN/inf/NONE/n-a strings converted to a true blank cell"))
+            series = df[header]
+            # --- pass 2: classify the column ---
             formula_share = float(series.apply(lambda v: isinstance(v, str) and v.startswith("=")).mean()) if len(series) else 0.0
             if formula_share >= 0.10:
                 profile.kind = "formula"
+                profile.missing = int(series.isna().sum())
+                profile.non_null = int(series.notna().sum())
                 continue
             nonblank = series[~series.apply(_is_blank)]
             if len(nonblank) == 0:
@@ -802,14 +1019,10 @@ class DeepCleaner:
             is_address_hint = bool(ADDRESS_HINT_RE.search(header_text))
             is_id_hint = bool(ID_HINT_RE.search(header_text))
             is_numeric_hint = bool(NUMERIC_HINT_RE.search(header_text))
-            is_category_hint = bool(CATEGORY_HINT_RE.search(header_text))
-            dayfirst = None
-            if self.options.day_first == "DMY":
-                dayfirst = True
-            elif self.options.day_first == "MDY":
+            is_category_hint = bool(CATEGORY_HINT_RE.search(header_text)) and not is_id_hint
+            dayfirst = True
+            if self.options.day_first == "MDY":
                 dayfirst = False
-            elif self.options.day_first == "auto":
-                dayfirst = _date_evidence_dayfirst(sample)
             date_hits = 0
             numeric_hits = 0
             email_hits = 0
@@ -820,7 +1033,7 @@ class DeepCleaner:
                 if isinstance(value, (_dt.date, _dt.datetime)):
                     date_hits += 1
                 elif isinstance(value, str):
-                    parsed_date, _, ambiguous = parse_date_value(value, dayfirst)
+                    parsed_date, _, _, _invalid = robust_parse_date(value, dayfirst)
                     if parsed_date is not None:
                         date_hits += 1
                     number, unit, pct = parse_numeric(value)
@@ -836,6 +1049,8 @@ class DeepCleaner:
                         phone_hits += 1
                 elif isinstance(value, (int, float)) and not isinstance(value, bool):
                     numeric_hits += 1
+                    if 20000 <= float(value) <= 80000:
+                        date_hits += 1
             n = max(1, len(sample))
             date_ratio = date_hits / n
             numeric_ratio = numeric_hits / n
@@ -846,9 +1061,11 @@ class DeepCleaner:
                 kind = "email"
             elif is_phone_hint or (phone_ratio >= 0.60 and not is_date_hint):
                 kind = "phone"
-            elif is_date_hint or (date_ratio >= 0.80 and not is_id_hint and not is_numeric_hint):
+            elif is_id_hint:
+                kind = "id"
+            elif is_date_hint or (date_ratio >= 0.80 and not is_numeric_hint):
                 kind = "date"
-            elif (is_numeric_hint or numeric_ratio >= 0.88) and not is_id_hint:
+            elif is_numeric_hint or numeric_ratio >= 0.88:
                 kind = "numeric"
             elif is_name_hint and not is_category_hint:
                 kind = "name"
@@ -859,6 +1076,7 @@ class DeepCleaner:
             profile.kind = kind
             if kind == "numeric" and percent_hits >= max(1, int(0.35 * n)):
                 profile.percent = True
+            # --- pass 3: normalise each surviving value ---
             unit_values: dict[Any, str] = {}
             for idx, value in series.items():
                 if _is_blank(value):
@@ -867,70 +1085,176 @@ class DeepCleaner:
                 new = value
                 if isinstance(value, str):
                     new = clean_text(value)
-                    if kind == "email":
-                        email = normalize_email(new)
-                        if email:
-                            new = email
-                    elif kind == "phone" and self.options.standardize_contacts:
-                        phone = normalize_phone(new, self.options.phone_region)
-                        if phone:
-                            new = phone
-                    elif kind == "date" and self.options.standardize_dates:
-                        parsed_date, fmt, ambiguous = parse_date_value(new, dayfirst)
-                        if parsed_date is not None and (not ambiguous or dayfirst is not None):
-                            new = parsed_date
-                        elif ambiguous:
-                            self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, new, "Ambiguous date preserved", "Date", "warning", "Set a day-first/month-first preference to resolve"))
-                    elif kind == "numeric" and self.options.standardize_numbers:
-                        number, unit, is_pct = parse_numeric(new)
-                        if number is not None:
-                            new = number
-                            if is_pct:
-                                new = number / 100.0
-                                profile.percent = True
-                            if unit and unit != "%":
-                                units_seen[unit] += 1
-                                unit_values[idx] = unit
-                    elif kind == "name" and self.options.title_case_names:
+                if isinstance(new, str) and EXCEL_ERROR_RE.match(new.strip()):
+                    continue
+                if kind == "email":
+                    email = normalize_email(new)
+                    if email:
+                        new = email
+                elif kind == "phone" and self.options.standardize_contacts:
+                    phone = normalize_phone(new, self.options.phone_region)
+                    if phone:
+                        new = phone
+                elif kind == "date" and self.options.standardize_dates:
+                    parsed_date, _fmt, _ambiguous, invalid = robust_parse_date(new, dayfirst)
+                    if parsed_date is not None:
+                        new = parsed_date
+                    else:
+                        df.at[idx, header] = None
+                        reason = "Calendar date does not exist" if invalid else "Text cannot be read as a date"
+                        self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, None, "Unparseable date blanked", "Date", "critical", reason + " - nulled instead of exporting garbage"))
+                        continue
+                elif kind == "numeric" and self.options.standardize_numbers:
+                    number, unit, is_pct = parse_numeric(new)
+                    if number is not None:
+                        if is_pct:
+                            number = number / 100.0
+                            profile.percent = True
+                        new = _as_clean_number(number)
+                        if unit and unit != "%":
+                            units_seen[unit] += 1
+                            unit_values[idx] = unit
+                    elif isinstance(value, str) and re.search(r"[A-Za-z]{2,}", value) and not re.fullmatch(r"(?i)(nan|[+-]?inf(inity)?|none|null|n/?a|undefined|missing)", value.strip()):
+                        self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, None, "Unparseable number flagged", "Numeric", "warning", f"'{original}' cannot be a number in {header}"))
+                elif kind == "name" and self.options.title_case_names:
+                    new = smart_title_case(new)
+                elif kind == "category":
+                    upper_count = sum(1 for s in sample if isinstance(s, str) and s.isupper())
+                    if upper_count >= max(2, int(0.6 * n)):
                         new = smart_title_case(new)
-                    elif kind == "category":
-                        upper_count = sum(1 for s in sample if isinstance(s, str) and s.isupper())
-                        if upper_count >= max(2, int(0.6 * n)):
-                            new = smart_title_case(new)
                 elif isinstance(value, _dt.datetime) and kind == "date":
                     new = value.date()
+                if isinstance(value, float) and math.isfinite(value) and abs(value - round(value)) < 1e-9 and new == value:
+                    new = _as_clean_number(value)
                 if new != original:
                     df.at[idx, header] = new
-                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, new, "Normalized value", profile.kind, "info"))
-            if kind == "numeric" and self.options.parse_units and units_seen:
-                meaningful = [u for u in units_seen if u and u != "%"]
-                if meaningful and self.options.intensity != "Safe":
-                    unit_header = f"{header} Unit"
-                    if unit_header not in df.columns and unit_values:
-                        df[unit_header] = pd.Series(unit_values).reindex(df.index).fillna("")
-                        profile.unit = ", ".join(sorted(units_seen.keys()))
-                        profiles[unit_header] = ColumnProfile(name=unit_header, kind="unit", non_null=len(unit_values), missing=len(df) - len(unit_values), unique=len(set(unit_values.values())))
-                        self._add_audit(audits, AuditEntry(ws.title, 0, c_pos + 1, f"{get_column_letter(c_pos + 1)}1", "", unit_header, "Created unit column", "Unit", "info", "Units extracted from numeric values"))
+                    action = "Float -> integer" if isinstance(original, float) and isinstance(new, int) else "Normalized value"
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, new, action, profile.kind, "info"))
+            if kind == "numeric" and not profile.percent:
+                df[header] = pd.Series(
+                    [_as_clean_number(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v for v in df[header].tolist()],
+                    index=df.index,
+                    dtype=object,
+                )
+            profile.non_null = int(df[header].notna().sum())
+            profile.missing = int(df[header].isna().sum())
             if self.cancelled():
                 raise CleaningCancelled("Cleaning cancelled by user")
             progress(12 + int(34 * c_pos / ncols), f"Normalising {header}...")
         return profiles
 
-    def _exact_dedupe(self, ws, df: pd.DataFrame):
+    def _drop_summary_rows(self, ws, df):
+        """Remove TOTAL / SUBTOTAL / GRAND TOTAL label rows that are not records."""
+        if df.empty:
+            return df, 0
+        label_re = re.compile(r"(?i)^\s*(?:grand\s+)?(?:sub\s*)?total\b|^\s*sum\b|^\s*overall\s+total\b")
+        drop = []
+        for idx in df.index:
+            row = df.loc[idx].tolist()
+            nonblank = [v for v in row if not _is_blank(v)]
+            if not nonblank or len(nonblank) > 4:
+                continue
+            texts = [str(v).strip() for v in nonblank if isinstance(v, str)]
+            if any(label_re.search(v) for v in texts):
+                drop.append(idx)
+        if not drop:
+            return df, 0
+        return df.drop(index=drop).copy(), len(drop)
+
+    def _canonical_row_key(self, df, index):
+        key = []
+        for value in df.loc[index].tolist():
+            if _is_blank(value) or null_token(value):
+                key.append("")
+            elif isinstance(value, _dt.datetime):
+                key.append(value.date().isoformat())
+            elif isinstance(value, _dt.date):
+                key.append(value.isoformat())
+            elif isinstance(value, float):
+                key.append(repr(_as_clean_number(value)))
+            else:
+                key.append(re.sub(r"\s+", " ", str(value)).strip().casefold())
+        return tuple(key)
+
+    def _exact_dedupe(self, ws, df):
         if df.empty:
             return df, []
-        normalized = df.fillna("").astype(str)
-        for col in normalized.columns:
-            normalized[col] = normalized[col].str.strip().str.casefold()
-            normalized[col] = normalized[col].str.replace(r"\s+", " ", regex=True)
-        keys = pd.util.hash_pandas_object(normalized, index=False)
         keep = "first" if str(self.options.keep_duplicates).lower().startswith("first") else "last"
-        duplicated = keys.duplicated(keep=keep)
-        duplicate_rows = list(df.index[duplicated])
-        audits: list[AuditEntry] = []
+        seen = {}
+        duplicate_rows = []
+        for idx in df.index:
+            key = self._canonical_row_key(df, idx)
+            if key in seen:
+                survivor = seen[key]
+                if keep == "first":
+                    duplicate_rows.append(idx)
+                else:
+                    duplicate_rows.append(survivor)
+                    seen[key] = idx
+            else:
+                seen[key] = idx
+        audits = []
         for idx in duplicate_rows:
             self._add_audit(audits, AuditEntry(ws.title, int(idx), 1, f"A{idx}", "Duplicate row", "Removed", "Exact duplicate removed", "Duplicate", "warning", "Keep-first/keep-last controls which row survives"))
-        return df.loc[~duplicated].copy(), audits
+        return df.drop(index=duplicate_rows).copy(), audits
+
+    def _merge_duplicate_rows(self, ws, df, audits):
+        """Merge rows sharing an identity key but differing only in blank cells."""
+        if df.empty or len(df.columns) < 2:
+            return df, 0
+        ids = [c for c in df.columns if ID_HINT_RE.search(str(c))]
+        if not ids:
+            return df, 0
+        groups = defaultdict(list)
+        positions = [list(df.columns).index(c) for c in ids]
+        for idx in df.index:
+            key = tuple(self._canonical_row_key(df, idx)[i] for i in positions)
+            groups[key].append(idx)
+        values = df.astype(object).where(pd.notna(df), None).copy()
+        drop = []
+        merged = 0
+        for _key, rows in groups.items():
+            if len(rows) < 2:
+                continue
+            base = rows[0]
+            for other in rows[1:]:
+                filled = False
+                for c_pos, col in enumerate(df.columns, start=1):
+                    if _is_blank(values.at[base, col]) and not _is_blank(values.at[other, col]):
+                        values.at[base, col] = values.at[other, col]
+                        self._add_audit(audits, AuditEntry(ws.title, int(base), c_pos, f"{get_column_letter(c_pos)}{base}", "BLANK", values.at[base, col], "Duplicate row merged", "Duplicate", "info", f"Blank filled from duplicate row {other}"))
+                        filled = True
+                drop.append(other)
+                merged += 1
+                self._add_audit(audits, AuditEntry(ws.title, int(other), 1, f"A{other}", "Duplicate row", "Merged", "Duplicate row merged", "Duplicate", "warning", f"Same identity key as row {base}" + (" - blanks filled" if filled else "")))
+        if not drop:
+            return df, 0
+        keep_rows = [i for i in df.index if i not in set(drop)]
+        return values.loc[keep_rows].copy(), merged
+
+    def _fuzzy_row_dedupe(self, ws, df, audits, profiles):
+        """Remove rows that match on every business field except the record ID and free-text notes."""
+        if len(df) < 2:
+            return df, 0
+        ignore = {c for c, pr in profiles.items() if pr.kind == "id"}
+        ignore.update(c for c in df.columns if re.search(r"(?i)note|comment|remark|description", str(c)))
+        cols = [c for c in df.columns if c not in ignore]
+        if not cols:
+            return df, 0
+        seen = {}
+        drop = []
+        for idx in df.index:
+            key = tuple(self._canonical_row_key(df, idx)[list(df.columns).index(c)] for c in cols)
+            if not any(key):
+                continue
+            if key in seen:
+                drop.append(idx)
+                self._add_audit(audits, AuditEntry(ws.title, int(idx), 1, f"A{idx}", "Near-duplicate row", "Removed", "Fuzzy row duplicate removed", "Duplicate", "warning", f"All business fields match row {seen[key]} (ID and notes ignored)"))
+            else:
+                seen[key] = idx
+        if not drop:
+            return df, 0
+        return df.drop(index=drop).copy(), len(drop)
 
     def _fuzzy_categories(self, ws, df: pd.DataFrame, profiles: dict[str, ColumnProfile]) -> list[AuditEntry]:
         audits: list[AuditEntry] = []

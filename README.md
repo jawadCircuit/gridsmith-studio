@@ -11,7 +11,7 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
 | Engine | Capability |
 | --- | --- |
 | Formula Doctor | Detects syntax typos, unclosed parentheses, mismatched quotes, broken references, off-by-one ranges, and hardcoded overrides. Wraps risky formulas in `IFERROR`, expands short aggregate ranges, restores hardcoded cells, and can flatten formulas to cached values. |
-| Deep Cleaner | Promotes headers, unmerges and fills merged bands, removes ghost rows/columns and invisible characters, repairs mojibake, normalizes dates/currencies/units/emails/phones/names, deduplicates exact and fuzzy matches, and audits IQR / modified Z-score / negative / duplicate-ID anomalies. |
+| Deep Cleaner | Promotes headers, unmerges and fills merged bands, removes ghost rows/columns and invisible characters, repairs mojibake, normalizes dates (including Excel serials, relative dates, impossible calendar dates, and ambiguous D/M/Y), currencies/units/emails/phones/names, strips null tokens and live DDE/formula payloads, coerces spelled numbers, deduplicates exact and fuzzy matches, drops TOTAL/SUBTOTAL rows, and audits IQR / modified Z-score / negative / duplicate-ID anomalies. |
 | Analyzer | Computes a weighted Data Health Score, before/after deltas, a missing-cell map, outlier breakdown, prioritized review list, and executive narrative. |
 | Exporter | Produces a styled `.xlsx` with `Cleaned_Data`, `Formula_Audit`, `Cleanup_Audit`, `Executive_Summary`, and optional pivot tabs. Includes filters, frozen headers, column widths, live formulas, and outlier highlighting. |
 | Optional AI | Google Gemini, Groq, OpenRouter, OpenAI, or any OpenAI-compatible endpoint (Ollama, LM Studio, DeepSeek). Keys are encrypted with Windows DPAPI. Disabled by default. |
@@ -82,18 +82,19 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
 ## Using the app
 
 1. **Load:** drag an `.xlsx` / `.xlsm` onto the drop zone, or click the zone to browse. Clicking always works even if another app is holding the drag-and-drop channel.
-2. **Choose sheets:** all sheets are selected by default; untick any sheet you do not want to touch. Use the per-sheet dropdown on the Diff Grid tab to review each sheet.
+2. **Choose sheets:** visible, non-empty sheets are selected by default. Hidden sheets and empty tabs are detected and left unticked; tick them only if you deliberately want them processed. Use the per-sheet dropdown on the Diff Grid tab to review each sheet.
 3. **Pick intensity:**
    - **Safe** - conservative repairs and exact dedupe only.
    - **Balanced** - recommended; fuzzy dedupe, date/currency normalization, outlier flags.
    - **Aggressive** - maximum normalization and near-duplicate clustering. Review the audit before you ship the file.
 4. **Formula policy:** keep live formulas (default) or flatten to cached values. Restore hardcoded formula cells only when you explicitly opt in.
-5. **RUN DEEP CLEAN**, then review:
+5. **Date order:** keep **Auto (day first)** for 10/02/2026 -> 2026-02-10, or force **Month first** for US-style sources. The choice applies to ambiguous slash dates only; ISO dates and Excel serials are unaffected.
+6. **RUN DEEP CLEAN**, then review:
    - **Diff Grid** - health cards plus before/after rows with teal edits and amber outlier flags.
    - **Formula Audit** - every formula, issue, repair, and hardcoded override, with per-sheet filtering.
    - **Charts & Insights** - health delta, largest blank columns, executive readout, outlier methods.
    - **One-Click Upgrades** - split full names/addresses, inject a live `SUM` row, add pivot tabs.
-6. **EXPORT** writes a new `.xlsx`. Your original file is never modified.
+7. **EXPORT** writes a new `.xlsx`. Your original file is never modified.
 
 ### Guarantees
 

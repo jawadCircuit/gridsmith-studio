@@ -199,6 +199,11 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.intensity = ctk.CTkSegmentedButton(self.sidebar, values=["Safe", "Balanced", "Aggressive"], height=34, font=self.f_small, selected_color=ACCENT, selected_hover_color=ACCENT_2, unselected_color=PANEL_2, fg_color=PANEL_2, text_color=TEXT)
         self.intensity.pack(fill="x", padx=14)
         self.intensity.set("Balanced")
+        self.date_order_label = ctk.CTkLabel(self.sidebar, text="Date order", font=self.f_small, text_color=MUTED)
+        self.date_order_label.pack(anchor="w", padx=14, pady=(10, 2))
+        self.date_order = ctk.CTkOptionMenu(self.sidebar, values=["Auto (day first)", "Day first", "Month first"], height=32, font=self.f_small, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
+        self.date_order.pack(fill="x", padx=14)
+        self.date_order.set("Auto (day first)")
         options = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         options.pack(fill="x", padx=18, pady=(12, 0))
         self.formula_var = ctk.BooleanVar(value=True)
@@ -578,13 +583,24 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             try:
                 wb = load_workbook(path, read_only=True)
                 names = list(wb.sheetnames)
+                meta = []
+                for ws in wb.worksheets:
+                 visible = getattr(ws, "sheet_state", "visible") == "visible"
+                 empty = True
+                 max_row = int(getattr(ws, "max_row", 1) or 1)
+                 max_col = int(getattr(ws, "max_column", 1) or 1)
+                 for row in ws.iter_rows(min_row=1, max_row=min(max_row, 8), max_col=min(max_col, 40), values_only=True):
+                  if any(v is not None and str(v).strip() != "" for v in row):
+                   empty = False
+                   break
+                 meta.append({"name": ws.title, "visible": visible, "empty": empty})
                 wb.close()
-                self._ui_queue.put(("loaded", (path, names)))
+                self._ui_queue.put(("loaded", (path, names, meta)))
             except Exception as exc:
                 self._ui_queue.put(("error", f"Could not open workbook:\n{exc}"))
         threading.Thread(target=work, daemon=True).start()
 
-    def _workbook_loaded(self, path: Path, names: list[str]):
+    def _workbook_loaded(self, path: Path, names: list[str], meta: list[dict] | None = None):
         self.path = path
         self.sheet_names = names
         self.formula_report = None
@@ -594,13 +610,26 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         for child in self.sheet_scroll.winfo_children():
             child.destroy()
         self.sheet_vars = {}
+        flags = {m.get("name"): m for m in (meta or [])}
+        selected = 0
         for name in names:
-            var = ctk.BooleanVar(value=True)
-            cb = ctk.CTkCheckBox(self.sheet_scroll, text=name, variable=var, font=self.f_small, width=16, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=TEXT, command=self._update_sheet_count)
-            cb.pack(anchor="w", padx=10, pady=5)
-            self.sheet_vars[name] = var
-        self.all_switch.select()
-        self.sheet_count.configure(text=f"{len(names)} selected")
+         info = flags.get(name, {})
+         visible = bool(info.get("visible", True))
+         empty = bool(info.get("empty", False))
+         default_on = visible and not empty
+         var = ctk.BooleanVar(value=default_on)
+         label = name if visible else f"{name}  (hidden)"
+         if empty and visible:
+          label = f"{name}  (empty)"
+         cb = ctk.CTkCheckBox(self.sheet_scroll, text=label, variable=var, font=self.f_small, width=16, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=TEXT, command=self._update_sheet_count)
+         cb.pack(anchor="w", padx=10, pady=5)
+         self.sheet_vars[name] = var
+         selected += int(default_on)
+        if selected == len(names):
+         self.all_switch.select()
+        else:
+         self.all_switch.deselect()
+        self.sheet_count.configure(text=f"{selected}/{len(names)} selected")
         self.file_label.configure(text=path.name)
         self.drop_sub.configure(text=str(path.parent)[:44])
         self.status_left.configure(text=f"Loaded {path.name}  |  {len(names)} sheet(s)  |  offline")
@@ -658,6 +687,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             fuzzy_dedupe=True,
             fill_merged_groups=True,
             detect_outliers=True,
+            day_first={"Auto (day first)": "auto", "Day first": "DMY", "Month first": "MDY"}[self.date_order.get()],
         )
         f_options = FormulaOptions(
             repair=bool(self.formula_var.get()),
@@ -943,6 +973,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             restore_hardcoded=bool(self.restore_var.get()),
             exact_dedupe=True,
             fuzzy_dedupe=False,
+            day_first={"Auto (day first)": "auto", "Day first": "DMY", "Month first": "MDY"}[self.date_order.get()],
         )
         cleaned = DeepCleaner(wb, None, options).run([generated.name]).outcomes[0]
         if self.clean_report is None:

@@ -42,6 +42,14 @@ def _clean_sheet_name(name: str, used: set[str]) -> str:
     return candidate
 
 
+EXPORT_DATE_FORMAT = "YYYY-MM-DD"
+DATE_NUMBER_FORMATS = {
+    "YYYY-MM-DD": "yyyy-mm-dd",
+    "DD/MM/YYYY": "dd/mm/yyyy",
+    "MM/DD/YYYY": "mm/dd/yyyy",
+}
+
+
 def _write_cell(ws, row: int, col: int, value: Any, style: Optional[str] = None):
     cell = ws.cell(row=row, column=col)
     if value is None:
@@ -50,7 +58,7 @@ def _write_cell(ws, row: int, col: int, value: Any, style: Optional[str] = None)
         cell.value = None
     elif isinstance(value, (_dt.datetime, _dt.date)):
         cell.value = value
-        cell.number_format = "yyyy-mm-dd"
+        cell.number_format = DATE_NUMBER_FORMATS.get(str(EXPORT_DATE_FORMAT or "YYYY-MM-DD"), "yyyy-mm-dd")
     elif isinstance(value, (list, dict, tuple, set)):
         cell.value = str(value)[:32000]
     else:
@@ -263,10 +271,11 @@ def _add_summary_sheet(wb: Workbook, analysis, report, used: set[str], formula_r
     row += 1
     ws.cell(row, 1, "ENGINE SUMMARY").font = Font(size=12, bold=True, color=NAVY)
     row += 1
+    deduped = sum(1 for o in report.outcomes for a in o.audits if getattr(a, "category", "") == "Duplicate" and getattr(a, "after", "") in ("Removed", "Merged"))
     lines = [
         f"Structural cleanup: {sum(len(o.structural) for o in report.outcomes)} operations logged.",
         f"Formula audit: {analysis.formulas} formulas, {analysis.formula_repaired} repaired, {analysis.range_expansions} ranges expanded.",
-        f"Outliers flagged (never deleted): {analysis.outliers}. Duplicate rows removed: {analysis.duplicate_rows}.",
+        f"Outliers flagged (never deleted): {analysis.outliers}. Duplicate rows removed/merged: {deduped}.",
         "All processing was performed locally. No workbook content left this computer.",
     ]
     for line in lines:

@@ -112,7 +112,7 @@ class AnalysisResult:
 def duplicate_count(df: pd.DataFrame) -> int:
     if df.empty:
         return 0
-    normalized = df.fillna("").astype(str)
+    normalized = df.astype(object).where(df.notna(), "").astype(str)
     keys = pd.util.hash_pandas_object(normalized, index=False)
     return int(keys.duplicated(keep="first").sum())
 
@@ -156,7 +156,27 @@ def type_consistency(df: pd.DataFrame) -> float:
     return float(np.mean(checks)) if checks else 1.0
 
 
-def compute_health_score(df: pd.DataFrame, formula_total: int = 0, formula_broken: int = 0, outlier_count: int = 0, before: bool = False) -> float:
+DEFECT_TOKENS = {"nan", "none", "null", "nil", "n/a", "na", "n.a.", "#n/a", "<na>", "inf", "+inf", "-inf", "infinity", "-infinity", "#value!", "#ref!", "#div/0!", "undefined", "missing"}
+
+
+def _defect_cell(value) -> int:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return 0
+    if isinstance(value, float) and not np.isfinite(value):
+        return 0
+    if isinstance(value, str) and value.strip().lower() in ("none", "null"):
+        return 1
+    text = str(value).strip().lower()
+    if not text:
+        return 0
+    if text in DEFECT_TOKENS:
+        return 1
+    if "cmd|" in text or "powershell" in text or "|/c " in text:
+        return 1
+    return 0
+
+
+def compute_health_score(df: pd.DataFrame, formula_total: int = 0, formula_broken: int = 0, outlier_count: int = 0, before: bool = False, defect_count: int = 0) -> float:
     if df is None or df.empty:
         return 0.0
     frame = df.copy()
@@ -170,8 +190,13 @@ def compute_health_score(df: pd.DataFrame, formula_total: int = 0, formula_broke
     dup_ratio = duplicate_count(frame) / max(1, len(frame))
     quality = messy_text_ratio(frame)
     consistency = type_consistency(frame)
+    defects = int(defect_count or 0) + sum(_defect_cell(v) for v in frame.to_numpy().ravel()) + duplicate_count(frame) * 2
+    defect_ratio = defects / cells
     formula_quality = 1.0 if formula_total <= 0 else max(0.0, 1.0 - formula_broken / formula_total)
     score = 100.0 * (0.28 * (0.55 + 0.45 * completeness) + 0.14 * (1.0 - dup_ratio) ** 1.5 + 0.26 * quality + 0.20 * consistency + 0.12 * formula_quality)
+    if before:
+        score = min(score, 90.0 + 10.0 * (1.0 - 3.0 * (defect_ratio + dup_ratio)))
+    score -= min(32.0, 100.0 * defect_ratio * 2.6)
     numeric = frame.select_dtypes(include=[np.number])
     numeric_cells = max(1, numeric.shape[0] * max(1, numeric.shape[1]))
     score -= min(5.0, 100.0 * outlier_count / numeric_cells * 0.9)
@@ -210,7 +235,11 @@ class DataAnalyzer:
             if "TOTAL" in [str(x) for x in before_frame.index]:
                 before_frame = before_frame.drop(index=[idx for idx in before_frame.index if str(idx) == "TOTAL"], errors="ignore")
             broken_formulas = len([r for r in outcome.formula_records if getattr(r, "issues", None) and not getattr(r, "applied", False)])
-            before_score = compute_health_score(before_frame, formula_total=max(1, len(outcome.formula_records)), formula_broken=broken_formulas, before=True)
+            ledger = list(getattr(outcome, "audits", []) or [])
+            defect_cells = len({(a.row, a.column) for a in ledger if getattr(a, "severity", "info") in ("critical", "warning")})
+            duplicate_rows = len([a for a in ledger if getattr(a, "category", "") == "Duplicate" and getattr(a, "after", "") in ("Removed", "Merged")])
+            before_defects = defect_cells + duplicate_rows * max(1, len(before_frame.columns))
+            before_score = compute_health_score(before_frame, formula_total=max(1, len(outcome.formula_records)), formula_broken=broken_formulas, before=True, defect_count=before_defects)
             after_score = compute_health_score(frame, formula_total=max(1, len(outcome.formula_records)), formula_broken=0)
             outcome.health_before = before_score
             outcome.health_after = after_score
@@ -256,7 +285,7 @@ class DataAnalyzer:
                 name=outcome.name, health_before=before_score, health_after=after_score,
                 rows_before=outcome.rows_before, rows_after=outcome.rows_after,
                 columns_before=int(outcome.before_df.shape[1]), columns_after=int(outcome.after_df.shape[1]),
-                missing_values=missing, duplicate_rows=dupes, changed_cells=len(outcome.audits),
+                missing_values=missing, duplicate_rows=dupes, changed_cells=len({(a.row, a.column) for a in outcome.audits if getattr(a, "severity", "info") in ("critical", "warning")}),
                 formula_count=len(outcome.formula_records), formula_broken=broken_formulas,
                 outlier_count=len(outcome.outliers), numeric_profiles=sheet_numeric,
                 category_profiles=sheet_category, outliers_by_method=dict(Counter(o.method for o in outcome.outliers)),
@@ -270,7 +299,7 @@ class DataAnalyzer:
             total_cells += int(outcome.after_df.shape[0] * outcome.after_df.shape[1])
             total_missing += missing
             total_dupes += dupes
-            total_changed += len(outcome.audits)
+            total_changed += len({(a.row, a.column) for a in outcome.audits if getattr(a, "severity", "info") in ("critical", "warning")})
             total_outliers += len(outcome.outliers)
         result.rows = total_rows
         result.columns = max((s.columns_after for s in result.sheets), default=0)
