@@ -1,0 +1,20 @@
+# SheetForge Pinnacle - pinned offline dependency set (Python 3.12, Windows x64)
+customtkinter==5.2.2
+tkinterdnd2==0.4.4.1
+matplotlib==3.9.2
+contourpy==1.2.1
+openpyxl==3.1.5
+xlrd==2.0.1
+pandas==2.2.3
+numpy==1.26.4
+scipy==1.14.1
+rapidfuzz==3.10.1
+python-dateutil==2.9.0.post0
+phonenumbers==8.13.47
+openai==1.54.4
+Pillow==10.4.0
+ftfy==6.3.0
+formulas==1.2.10
+
+# Build only (not needed at runtime)
+pyinstaller==6.11.1

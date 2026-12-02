@@ -1,0 +1,1352 @@
+"""Gridsmith Studio - offline structural and data cleaning engine.
+
+All work happens in a caller-owned background thread. The module is deliberately
+UI-free so it can be tested independently and reused by the exporter.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import math
+import re
+import time
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Iterable, Optional
+
+import numpy as np
+import pandas as pd
+from openpyxl.utils import get_column_letter
+
+try:
+    import ftfy
+except Exception:
+    ftfy = None
+
+try:
+    import phonenumbers
+except Exception:
+    phonenumbers = None
+
+try:
+    from rapidfuzz import fuzz, process as rf_process
+except Exception:
+    fuzz = None
+    rf_process = None
+
+from formula_doctor import MiniFormulaEvaluator
+
+
+MAX_AUDIT_ROWS = 500_000
+EMAIL_RE = re.compile(r"^[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}$", re.I)
+PHONE_CHARS_RE = re.compile(r"^[+()\-\s.\d]{7,}$")
+DATE_HINT_RE = re.compile(r"(date|day|month|year|created|updated|joined|birth|dob|timestamp)", re.I)
+EMAIL_HINT_RE = re.compile(r"(e[-_ ]?mail|email address)", re.I)
+PHONE_HINT_RE = re.compile(r"(phone|mobile|cell|tel|telephone|contact no)", re.I)
+NAME_HINT_RE = re.compile(r"(full[ _-]?name|customer[ _-]?name|employee[ _-]?name|contact[ _-]?name|first[ _-]?name|last[ _-]?name|^name$)", re.I)
+ADDRESS_HINT_RE = re.compile(r"(address|street)", re.I)
+ID_HINT_RE = re.compile(r"(^id$|_id$|invoice|order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|account[ _-]?(no|num))", re.I)
+NUMERIC_HINT_RE = re.compile(r"(amount|price|revenue|cost|unit|qty|quantity|salary|tax|total|discount|score|age|value|balance|weight|height|margin|profit|spend|budget|rate)", re.I)
+CATEGORY_HINT_RE = re.compile(r"(company|organization|organisation|city|town|country|department|division|region|state|province|status|category|vendor|supplier|segment|industry)", re.I)
+
+ACRONYMS = {
+    "USA", "UK", "UAE", "EU", "CEO", "CFO", "CTO", "COO", "CIO", "CMO", "VP",
+    "VAT", "GST", "ID", "HQ", "LLC", "INC", "LTD", "PLC", "GmbH", "AG", "SA",
+    "NYSE", "NASDAQ", "API", "SKU", "ROI", "KPI", "HR", "IT", "QA", "B2B",
+    "B2C", "PO", "CRM", "ERP", "EMEA", "APAC", "AMER", "US", "CA", "AU",
+}
+
+LEGAL_SUFFIXES = {
+    "corp", "corporation", "inc", "incorporated", "llc", "ltd", "limited",
+    "plc", "gmbh", "ag", "sa", "co", "company", "holdings", "group", "the",
+}
+
+TARGET_CATEGORY_COLUMNS = {
+    "company", "company name", "organization", "organisation", "org",
+    "city", "town", "country", "country name", "department", "division",
+    "region", "state", "province", "vendor", "supplier", "category",
+    "industry", "segment", "status",
+}
+
+DATE_FORMATS = [
+    "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d",
+    "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y",
+    "%d.%m.%Y", "%m.%d.%Y", "%d/%m/%y", "%m/%d/%y",
+    "%d-%b-%Y", "%d-%b-%y", "%b %d, %Y", "%B %d, %Y",
+    "%d %b %Y", "%d %B %Y", "%b %d %y", "%d-%B-%Y",
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%m/%d/%Y %H:%M",
+    "%d/%m/%Y %H:%M", "%Y/%m/%d %H:%M:%S",
+]
+
+
+class CleaningCancelled(Exception):
+    """Raised when the user cancels a long-running clean."""
+
+
+@dataclass
+class CleanOptions:
+    intensity: str = "Balanced"
+    repair_formulas: bool = True
+    formula_mode: str = "Preserve & Repair Live Formulas"
+    fuzzy_dedupe: bool = True
+    exact_dedupe: bool = True
+    keep_duplicates: str = "first"
+    fuzzy_threshold: float = 88.0
+    standardize_dates: bool = True
+    standardize_numbers: bool = True
+    standardize_contacts: bool = True
+    title_case_names: bool = True
+    parse_units: bool = True
+    detect_outliers: bool = True
+    fill_merged_groups: bool = True
+    restore_hardcoded: bool = False
+    auto_summary_rows: bool = False
+    phone_region: str = "US"
+    day_first: str = "auto"
+    date_format: str = "YYYY-MM-DD"
+
+    @classmethod
+    def preset(cls, intensity: str, **overrides):
+        intensity = (intensity or "Balanced").title()
+        if intensity == "Safe":
+            values = dict(fuzzy_threshold=92.0, restore_hardcoded=False, fill_merged_groups=False)
+        elif intensity == "Aggressive":
+            values = dict(fuzzy_threshold=84.0, restore_hardcoded=True, fill_merged_groups=True)
+        else:
+            values = dict(fuzzy_threshold=88.0, restore_hardcoded=False, fill_merged_groups=True)
+        values.update(overrides)
+        return cls(intensity=intensity, **values)
+
+
+@dataclass
+class AuditEntry:
+    sheet: str
+    row: int
+    column: int
+    cell: str
+    before: Any
+    after: Any
+    action: str
+    category: str = "Value"
+    severity: str = "info"
+    note: str = ""
+
+
+@dataclass
+class OutlierRecord:
+    sheet: str
+    row: int
+    column: int
+    cell: str
+    column_name: str
+    value: Any
+    method: str
+    severity: str = "warning"
+    reason: str = ""
+
+
+@dataclass
+class ColumnProfile:
+    name: str
+    kind: str = "text"
+    non_null: int = 0
+    missing: int = 0
+    unique: int = 0
+    unit: str = ""
+    percent: bool = False
+
+
+@dataclass
+class SheetOutcome:
+    name: str
+    header_row: int
+    source_headers: list[str]
+    source_columns: dict[str, int]
+    before_df: pd.DataFrame
+    before_display_df: pd.DataFrame
+    after_df: pd.DataFrame
+    display_df: pd.DataFrame
+    audits: list[AuditEntry] = field(default_factory=list)
+    outliers: list[OutlierRecord] = field(default_factory=list)
+    formula_records: list[Any] = field(default_factory=list)
+    hardcoded_records: list[Any] = field(default_factory=list)
+    profiles: dict[str, ColumnProfile] = field(default_factory=dict)
+    structural: list[str] = field(default_factory=list)
+    percent_columns: set[str] = field(default_factory=set)
+    unit_columns: dict[str, str] = field(default_factory=dict)
+    pivot_tables: dict[str, pd.DataFrame] = field(default_factory=dict)
+    summary_row: bool = False
+    upgrades_applied: list[str] = field(default_factory=list)
+    health_before: float = 0.0
+    health_after: float = 0.0
+    stats: dict[str, Any] = field(default_factory=dict)
+    elapsed: float = 0.0
+
+    @property
+    def rows_before(self) -> int:
+        return len(self.before_df)
+
+    @property
+    def rows_after(self) -> int:
+        return len(self.after_df)
+
+    @property
+    def changes(self) -> int:
+        return len(self.audits)
+
+    @property
+    def outliers_count(self) -> int:
+        return len(self.outliers)
+
+
+@dataclass
+class CleanReport:
+    outcomes: list[SheetOutcome] = field(default_factory=list)
+    options: CleanOptions = field(default_factory=CleanOptions)
+    elapsed: float = 0.0
+    cancelled: bool = False
+
+    @property
+    def total_audits(self) -> int:
+        return sum(len(o.audits) for o in self.outcomes)
+
+    @property
+    def total_outliers(self) -> int:
+        return sum(len(o.outliers) for o in self.outcomes)
+
+    @property
+    def primary(self) -> Optional[SheetOutcome]:
+        return self.outcomes[0] if self.outcomes else None
+
+    def by_name(self, name: str) -> Optional[SheetOutcome]:
+        return next((o for o in self.outcomes if o.name == name), None)
+
+
+def smart_title_case(value: str) -> str:
+    if not value:
+        return value
+    text = str(value).strip()
+    if not re.search(r"[A-Za-z]", text):
+        return text
+    tokens = re.split(r"(\s+|[-/])", text)
+    out: list[str] = []
+    for token in tokens:
+        if not token or token.isspace() or token in "-/":
+            out.append(token)
+            continue
+        upper = token.upper()
+        core = re.sub(r"[^A-Za-z&]", "", upper)
+        if upper in ACRONYMS:
+            out.append(token)
+        elif token.isupper() and len(core) <= 5 and upper in ACRONYMS:
+            out.append(token)
+        else:
+            pieces = re.split(r"([\x27\u2019])", token)
+            rebuilt = ""
+            for piece in pieces:
+                if piece in ("\x27", "\u2019"):
+                    rebuilt += piece
+                elif piece:
+                    rebuilt += piece[:1].upper() + piece[1:].lower()
+            out.append(rebuilt)
+    result = "".join(out)
+    result = re.sub(r"\bInc\b\.?", "Inc.", result)
+    result = re.sub(r"\bLtd\b\.?", "Ltd.", result)
+    result = re.sub(r"\bCorp\b\.?", "Corp.", result)
+    return result
+
+
+def clean_text(value: Any):
+    if value is None:
+        return ""
+    if isinstance(value, (int, float, _dt.date, _dt.datetime, bool)):
+        return value
+    text = str(value)
+    if ftfy is not None and any(marker in text for marker in ("Ã", "Â", "â€", "Ã¢", "Ãƒ")):
+        try:
+            text = ftfy.fix_text(text)
+        except Exception:
+            pass
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\u00a0", " ").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "")
+    text = text.replace("\ufeff", "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    text = text.replace("\t", " ")
+    text = re.sub(r"[ ]{2,}", " ", text)
+    return text.strip()
+
+
+def normalize_key(value: Any, remove_legal_suffix: bool = False) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    if isinstance(value, (_dt.date, _dt.datetime)):
+        return value.isoformat()
+    text = clean_text(value)
+    text = str(text).casefold().strip()
+    text = text.replace("&", " and ")
+    text = re.sub(r"[^\w\s]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if remove_legal_suffix:
+        parts = text.split()
+        while parts and parts[-1] in LEGAL_SUFFIXES:
+            parts.pop()
+        text = " ".join(parts)
+    return text
+
+
+def soundex(word: str) -> str:
+    """Small, dependency-free American Soundex implementation."""
+    letters = re.sub(r"[^A-Za-z]", "", word).upper()
+    if not letters:
+        return ""
+    mapping = {
+        "B": "1", "F": "1", "P": "1", "V": "1",
+        "C": "2", "G": "2", "J": "2", "K": "2", "Q": "2", "S": "2", "X": "2", "Z": "2",
+        "D": "3", "T": "3",
+        "L": "4", "M": "5", "N": "5", "R": "6",
+    }
+    first = letters[0]
+    encoded = [first]
+    prev = mapping.get(first, "")
+    for ch in letters[1:]:
+        code = mapping.get(ch, "")
+        if code and code != prev:
+            encoded.append(code)
+        if ch not in "HW":
+            prev = code
+    return (first + "".join(encoded[1:]) + "000")[:4]
+
+
+def _is_blank(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return isinstance(value, str) and value.strip() == ""
+
+
+def _safe_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            result = float(value)
+            return result if math.isfinite(result) else None
+        except Exception:
+            return None
+    try:
+        return float(str(value).strip())
+    except Exception:
+        return None
+
+
+def parse_numeric(value: Any):
+    """Return (number, unit, is_percent) while handling currency and accounting formats."""
+    if value is None or isinstance(value, bool):
+        return None, "", False
+    if isinstance(value, (int, float)):
+        return float(value), "", False
+    text = clean_text(value)
+    if not text or not re.search(r"\d", text):
+        return None, "", False
+    negative_parens = text.startswith("(") and text.endswith(")")
+    is_percent = "%" in text or "percent" in text.lower()
+    if negative_parens:
+        text = text[1:-1].strip()
+    text = re.sub(r"(?i)\b(USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|AED|SAR|BRL|MXN)\b", "", text)
+    text = text.replace("$", "").replace("\u20ac", "").replace("\u00a3", "").replace("\u20b9", "").replace("\u00a5", "")
+    text = text.replace("\u00a0", " ").strip()
+    unit = ""
+    if re.search(r"%|\bpercent\b", text, re.I):
+        text = re.sub(r"%|\bpercent\b", "", text, flags=re.I).strip()
+        unit = "%"
+    m = re.match(r"^([+\-]?\s*[\d][\d,\.\s]*)(?:\s*([A-Za-z][A-Za-z0-9./ ]{0,14}))?$", text)
+    if not m:
+        m2 = re.match(r"^([A-Za-z]{1,8})\s*([+\-]?[\d][\d,\.]*)$", text)
+        if m2:
+            unit = m2.group(1)
+            text = m2.group(2)
+        else:
+            return None, "", False
+    else:
+        text = m.group(1)
+        if m.group(2):
+            unit = m.group(2).strip()
+    text = re.sub(r"\s", "", text)
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        if text.count(",") == 1 and len(text.rsplit(",", 1)[1]) <= 2:
+            text = text.replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    try:
+        number = float(Decimal(text))
+    except (InvalidOperation, ValueError):
+        return None, "", False
+    if negative_parens:
+        number = -abs(number)
+    if unit.lower() in {"kg", "kgs", "lb", "lbs", "g", "mg", "m", "cm", "mm", "km", "ft", "in", "l", "ml", "unit", "units", "pcs"}:
+        unit = unit.lower()
+    return number, unit, is_percent
+
+
+def _date_evidence_dayfirst(values: Iterable[Any]) -> Optional[bool]:
+    evidence = False
+    dayfirst = False
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        m = re.match(r"^\s*(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*\d{2,4}", value)
+        if not m:
+            continue
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > 12 and b <= 12:
+            evidence = True
+            dayfirst = True
+        elif b > 12 and a <= 12:
+            evidence = True
+            dayfirst = False
+    return dayfirst if evidence else None
+
+
+def parse_date_value(value: Any, dayfirst: Optional[bool] = None):
+    """Return (date, format_used, ambiguous) and never silently swap D/M/Y."""
+    if value is None or isinstance(value, bool):
+        return None, "", False
+    if isinstance(value, _dt.datetime):
+        return value.date(), "datetime", False
+    if isinstance(value, _dt.date):
+        return value, "date", False
+    if isinstance(value, (int, float)):
+        if 20000 <= float(value) <= 80000:
+            try:
+                from openpyxl.utils.datetime import from_excel
+                result = from_excel(float(value))
+                if isinstance(result, _dt.datetime):
+                    result = result.date()
+                return result, "excel_serial", False
+            except Exception:
+                return None, "", False
+        return None, "", False
+    text = clean_text(value)
+    if not text:
+        return None, "", False
+    ambiguous = False
+    m = re.match(r"^\s*(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*\d{2,4}(?:\s+.*)?$", text)
+    if m:
+        first, second = int(m.group(1)), int(m.group(2))
+        if first <= 12 and second <= 12 and dayfirst is None:
+            ambiguous = True
+    if m and dayfirst is not None:
+        candidate_formats = (
+            ["%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y"]
+            if dayfirst
+            else ["%m/%d/%Y", "%m-%d-%Y", "%m.%d.%Y", "%m/%d/%y", "%m-%d-%y"]
+        )
+        for fmt in candidate_formats:
+            try:
+                parsed = _dt.datetime.strptime(text, fmt)
+                return parsed.date(), fmt, ambiguous
+            except ValueError:
+                continue
+    for fmt in DATE_FORMATS:
+        try:
+            parsed = _dt.datetime.strptime(text, fmt)
+            return parsed.date(), fmt, ambiguous
+        except ValueError:
+            continue
+    try:
+        from dateutil import parser as date_parser
+        parsed = date_parser.parse(text, fuzzy=False, dayfirst=bool(dayfirst) if dayfirst is not None else False)
+        if parsed.year < 1900 or parsed.year > 2200:
+            return None, "", False
+        if m and first <= 12 and second <= 12 and dayfirst is None:
+            return None, "", True
+        return parsed.date(), "dateutil", False
+    except Exception:
+        return None, "", ambiguous
+
+
+def normalize_email(value: Any) -> Optional[str]:
+    text = clean_text(value)
+    if not text:
+        return None
+    matches = re.findall(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", text, re.I)
+    if matches:
+        return matches[0].strip().lower()
+    return None
+
+
+def normalize_phone(value: Any, region: str = "US") -> Optional[str]:
+    text = clean_text(value)
+    if not text:
+        return None
+    if phonenumbers is not None:
+        try:
+            parsed = phonenumbers.parse(text, region or "US")
+            if phonenumbers.is_possible_number(parsed) and phonenumbers.is_valid_number(parsed):
+                return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        except Exception:
+            pass
+    digits = re.sub(r"\D", "", text)
+    if len(digits) < 7:
+        return None
+    if text.strip().startswith("+"):
+        return "+" + digits
+    if len(digits) == 11 and digits.startswith("1"):
+        return "+" + digits
+    return digits
+
+
+def _header_score(values: list[Any], merged: bool) -> float:
+    nonempty = [v for v in values if not _is_blank(v)]
+    if len(nonempty) < 2:
+        return -100.0
+    texts = [str(v) for v in nonempty]
+    unique = len(set(t.casefold() for t in texts))
+    numeric = sum(1 for v in nonempty if isinstance(v, (int, float)) and not isinstance(v, bool))
+    short_text = sum(1 for v in nonempty if isinstance(v, str) and 1 <= len(v.strip()) <= 40)
+    keywords = sum(1 for v in texts if re.search(r"(name|id|date|amount|price|city|country|company|qty|quantity|email|phone|status|department|invoice|total|address)", v, re.I))
+    score = len(nonempty) * 1.2 + unique * 0.6 + short_text * 0.5 + keywords * 2.2
+    score -= numeric * 1.4
+    if merged:
+        score -= 12
+    return score
+
+
+def detect_header_row(ws, values_ws=None, scan_limit: int = 40) -> int:
+    max_row = min(max(ws.max_row, values_ws.max_row if values_ws is not None else ws.max_row), scan_limit)
+    max_col = min(max(ws.max_column, values_ws.max_column if values_ws is not None else ws.max_column), 60)
+    merged_rows = set()
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row == rng.max_row:
+            merged_rows.add(rng.min_row)
+    best_row, best_score = 1, -9999.0
+    for row in range(1, max_row + 1):
+        values: list[Any] = []
+        for col in range(1, max_col + 1):
+            value = None
+            if values_ws is not None:
+                try:
+                    value = values_ws.cell(row=row, column=col).value
+                except Exception:
+                    value = None
+            if value is None:
+                value = ws.cell(row=row, column=col).value
+            values.append(value)
+        score = _header_score(values, row in merged_rows)
+        if score > best_score + 0.01:
+            best_score = score
+            best_row = row
+    if best_score < 0:
+        return 1
+    return best_row
+
+
+def _dedupe_headers(headers: Iterable[Any]) -> list[str]:
+    out: list[str] = []
+    seen: Counter = Counter()
+    for index, header in enumerate(headers, start=1):
+        text = clean_text(header)
+        if text == "":
+            text = f"Column {index}"
+        text = re.sub(r"\s+", " ", str(text)).strip()
+        key = text.casefold()
+        seen[key] += 1
+        if seen[key] > 1:
+            text = f"{text}_{seen[key]}"
+        out.append(text)
+    return out
+
+
+def _cell_display(ws, vws, row: int, col: int, flatten: bool = False):
+    cell = ws.cell(row=row, column=col)
+    raw = cell.value
+    cached = None
+    if vws is not None:
+        try:
+            cached = vws.cell(row=row, column=col).value
+        except Exception:
+            cached = None
+    if isinstance(raw, str) and raw.startswith("="):
+        if flatten:
+            if cached is not None:
+                return cached
+            try:
+                return MiniFormulaEvaluator(ws, ws.parent, vws.parent if vws is not None else None).evaluate(raw)
+            except Exception:
+                return None
+        return raw
+    return raw
+
+
+def _display_formula_value(ws, vws, formula, row: int, col: int):
+    if not (isinstance(formula, str) and formula.startswith("=")):
+        return formula
+    if vws is not None:
+        cached = vws.cell(row=row, column=col).value
+        if cached is not None:
+            return cached
+    try:
+        return MiniFormulaEvaluator(ws, ws.parent, vws.parent if vws is not None else None).evaluate(formula)
+    except Exception:
+        return formula
+
+
+class DeepCleaner:
+    def __init__(
+        self,
+        workbook,
+        values_workbook=None,
+        options: Optional[CleanOptions] = None,
+        progress: Optional[Callable[[int, str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ):
+        self.wb = workbook
+        self.vwb = values_workbook
+        self.options = options or CleanOptions()
+        self.progress = progress or (lambda _p, _m: None)
+        self.cancelled = cancelled or (lambda: False)
+        self._audit_total = 0
+
+    def run(self, sheet_names: Optional[list[str]] = None) -> CleanReport:
+        started = time.time()
+        names = sheet_names or [ws.title for ws in self.wb.worksheets]
+        report = CleanReport(options=self.options)
+        total = max(1, len(names))
+        for i, name in enumerate(names):
+            if self.cancelled():
+                report.cancelled = True
+                raise CleaningCancelled("Cleaning cancelled by user")
+            if name not in self.wb.sheetnames:
+                continue
+            base = int(100 * i / total)
+            span = max(1, int(100 / total))
+            def sheet_progress(pct: int, msg: str, _base=base, _span=span):
+                self.progress(min(99, _base + int(_span * pct / 100)), msg)
+            outcome = self._process_sheet(self.wb[name], sheet_progress)
+            report.outcomes.append(outcome)
+            self.progress(min(99, base + span), f"Completed {name}")
+        report.elapsed = time.time() - started
+        self.progress(100, f"Cleaning complete - {len(report.outcomes)} sheet(s), {report.total_audits:,} changes")
+        return report
+
+    def _add_audit(self, audit_list: list[AuditEntry], entry: AuditEntry) -> None:
+        if self._audit_total >= MAX_AUDIT_ROWS:
+            return
+        audit_list.append(entry)
+        self._audit_total += 1
+
+    def _process_sheet(self, ws, progress: Callable[[int, str], None]) -> SheetOutcome:
+        started = time.time()
+        vws = self.vwb[ws.title] if self.vwb is not None and ws.title in self.vwb.sheetnames else None
+        progress(4, "Detecting the true header row...")
+        header_row = detect_header_row(ws, vws)
+        max_row = min(max(ws.max_row, vws.max_row if vws is not None else ws.max_row), 200000)
+        max_col = min(max(ws.max_column, vws.max_column if vws is not None else ws.max_column), 200)
+        merged_ranges = list(ws.merged_cells.ranges)
+        grid: list[list[Any]] = []
+        for row in range(header_row, max_row + 1):
+            values = []
+            for col in range(1, max_col + 1):
+                values.append(_cell_display(ws, vws, row, col, flatten=False))
+            grid.append(values)
+        merged_fills: list[tuple[int, int, int, int, Any]] = []
+        for rng in merged_ranges:
+            if rng.max_row < header_row:
+                continue
+            top = ws.cell(rng.min_row, rng.min_col).value
+            if top is None and vws is not None:
+                top = vws.cell(rng.min_row, rng.min_col).value
+            if rng.min_col <= max_col and rng.min_row >= header_row:
+                for r in range(max(rng.min_row, header_row), min(rng.max_row, max_row) + 1):
+                    for c in range(rng.min_col, min(rng.max_col, max_col) + 1):
+                        grid[r - header_row][c - 1] = top
+                merged_fills.append((rng.min_row, rng.max_row, rng.min_col, rng.max_col, top))
+        headers = _dedupe_headers([grid[0][c - 1] if c <= max_col else "" for c in range(1, max_col + 1)])
+        source_headers = list(headers)
+        source_columns = {header: i + 1 for i, header in enumerate(headers)}
+        while grid and all(_is_blank(v) for v in grid[-1]):
+            grid.pop()
+            max_row -= 1
+        while max_col > 0 and all(_is_blank(row[max_col - 1]) for row in grid):
+            for row in grid:
+                row.pop()
+            max_col -= 1
+            headers.pop()
+        data_rows = grid[1:]
+        row_numbers = list(range(header_row + 1, header_row + 1 + len(data_rows)))
+        before_df = pd.DataFrame(data_rows, index=row_numbers, columns=headers[:max_col])
+        before_display_df = before_df.copy()
+        for pos, header in enumerate(headers[:max_col], start=1):
+            if header not in before_display_df.columns:
+                continue
+            for idx in before_df.index:
+                value = before_df.at[idx, header]
+                if isinstance(value, str) and value.startswith("="):
+                    before_display_df.at[idx, header] = _display_formula_value(ws, vws, value, idx, pos)
+        audits: list[AuditEntry] = []
+        structural: list[str] = []
+        if header_row > 1:
+            structural.append(f"Promoted row {header_row} to header; removed {header_row - 1} title/padding row(s)")
+            audits.append(AuditEntry(ws.title, header_row, 1, f"A{header_row}", "Banner/padding", "Header row", "Header promotion", "Structure", "info"))
+        if merged_ranges:
+            structural.append(f"Unmerged {len(merged_ranges)} merged region(s) and propagated group labels")
+            for (r1, r2, c1, c2, value) in merged_fills:
+                audits.append(AuditEntry(ws.title, r1, c1, f"{get_column_letter(c1)}{r1}", "Merged region", value, "Unmerged / forward-filled", "Structure", "info"))
+        before_rows = len(before_df)
+        nonempty_row_mask = ~before_df.apply(lambda r: all(_is_blank(v) for v in r), axis=1)
+        removed_empty_rows = int((~nonempty_row_mask).sum())
+        before_df = before_df.loc[nonempty_row_mask]
+        before_display_df = before_display_df.loc[nonempty_row_mask]
+        empty_cols = [c for c in before_df.columns if before_df[c].apply(_is_blank).all()]
+        if empty_cols:
+            before_df = before_df.drop(columns=empty_cols)
+            before_display_df = before_display_df.drop(columns=empty_cols)
+        headers = list(before_df.columns)
+        if removed_empty_rows:
+            structural.append(f"Purged {removed_empty_rows} completely empty row(s)")
+        if empty_cols:
+            structural.append(f"Purged {len(empty_cols)} completely empty column(s)")
+        if self.options.fill_merged_groups:
+            filled_count = 0
+            for (r1, r2, c1, c2, value) in merged_fills:
+                header = headers[c1 - 1] if 0 <= c1 - 1 < len(headers) else None
+                if header is None or header not in before_df.columns:
+                    continue
+                for idx in before_df.index:
+                    if r1 < idx <= r2 and _is_blank(before_df.at[idx, header]):
+                        before_df.at[idx, header] = value
+                        before_display_df.at[idx, header] = value
+                        filled_count += 1
+            if filled_count:
+                structural.append(f"Forward-filled {filled_count} hierarchical group cell(s)")
+        after_df = before_df.copy()
+        progress(12, "Normalising whitespace, encodings, and cell values...")
+        profiles = self._clean_cells(ws, after_df, audits, progress)
+        after_df = after_df.drop(columns=[c for c in after_df.columns if after_df[c].apply(_is_blank).all()])
+        progress(48, "Removing exact duplicate rows...")
+        if self.options.exact_dedupe and len(after_df) > 1:
+            before_dedup = len(after_df)
+            after_df, duplicate_audits = self._exact_dedupe(ws, after_df)
+            audits.extend(duplicate_audits)
+            if before_dedup != len(after_df):
+                structural.append(f"Removed {before_dedup - len(after_df)} exact duplicate row(s)")
+        progress(58, "Clustering near-duplicate categories...")
+        if self.options.fuzzy_dedupe and len(after_df) > 1:
+            fuzzy_audits = self._fuzzy_categories(ws, after_df, profiles)
+            audits.extend(fuzzy_audits)
+            if fuzzy_audits:
+                structural.append(f"Standardized {len(fuzzy_audits)} near-duplicate categorical value(s)")
+        progress(74, "Scanning anomalies with IQR and modified Z-score...")
+        outliers: list[OutlierRecord] = []
+        if self.options.detect_outliers:
+            outliers = self._outlier_scan(ws, after_df, profiles)
+        display_df = self._build_display_df(ws, vws, after_df, source_columns)
+        outcome = SheetOutcome(
+            name=ws.title,
+            header_row=header_row,
+            source_headers=source_headers,
+            source_columns=source_columns,
+            before_df=before_df,
+            before_display_df=before_display_df,
+            after_df=after_df,
+            display_df=display_df,
+            audits=audits,
+            outliers=outliers,
+            profiles=profiles,
+            structural=structural,
+            elapsed=time.time() - started,
+        )
+        outcome.stats = {
+            "rows_before": len(before_df),
+            "rows_after": len(after_df),
+            "cols_before": len(before_df.columns),
+            "cols_after": len(after_df.columns),
+            "empty_rows_removed": removed_empty_rows,
+            "empty_cols_removed": len(empty_cols),
+            "duplicate_rows_removed": max(0, len(before_df) - len(after_df)),
+            "audits": len(audits),
+            "structural": structural,
+        }
+        progress(92, "Building preview and audit trail...")
+        return outcome
+
+    def _clean_cells(self, ws, df: pd.DataFrame, audits: list[AuditEntry], progress: Callable[[int, str], None]) -> dict[str, ColumnProfile]:
+        profiles: dict[str, ColumnProfile] = {}
+        ncols = max(1, len(df.columns))
+        for c_pos, header in enumerate(list(df.columns), start=1):
+            if self.cancelled():
+                raise CleaningCancelled("Cleaning cancelled by user")
+            series = df[header]
+            header_text = str(header)
+            profile = ColumnProfile(name=header, non_null=int(series.notna().sum()), missing=int(series.isna().sum()), unique=int(series.nunique(dropna=True)))
+            profiles[header] = profile
+            formula_share = float(series.apply(lambda v: isinstance(v, str) and v.startswith("=")).mean()) if len(series) else 0.0
+            if formula_share >= 0.10:
+                profile.kind = "formula"
+                continue
+            nonblank = series[~series.apply(_is_blank)]
+            if len(nonblank) == 0:
+                profile.kind = "empty"
+                continue
+            sample = nonblank.head(500).tolist()
+            is_date_hint = bool(DATE_HINT_RE.search(header_text))
+            is_email_hint = bool(EMAIL_HINT_RE.search(header_text))
+            is_phone_hint = bool(PHONE_HINT_RE.search(header_text))
+            is_name_hint = bool(NAME_HINT_RE.search(header_text))
+            is_address_hint = bool(ADDRESS_HINT_RE.search(header_text))
+            is_id_hint = bool(ID_HINT_RE.search(header_text))
+            is_numeric_hint = bool(NUMERIC_HINT_RE.search(header_text))
+            is_category_hint = bool(CATEGORY_HINT_RE.search(header_text))
+            dayfirst = None
+            if self.options.day_first == "DMY":
+                dayfirst = True
+            elif self.options.day_first == "MDY":
+                dayfirst = False
+            elif self.options.day_first == "auto":
+                dayfirst = _date_evidence_dayfirst(sample)
+            date_hits = 0
+            numeric_hits = 0
+            email_hits = 0
+            phone_hits = 0
+            percent_hits = 0
+            units_seen: Counter = Counter()
+            for value in sample:
+                if isinstance(value, (_dt.date, _dt.datetime)):
+                    date_hits += 1
+                elif isinstance(value, str):
+                    parsed_date, _, ambiguous = parse_date_value(value, dayfirst)
+                    if parsed_date is not None:
+                        date_hits += 1
+                    number, unit, pct = parse_numeric(value)
+                    if number is not None:
+                        numeric_hits += 1
+                        if unit:
+                            units_seen[unit] += 1
+                        if pct:
+                            percent_hits += 1
+                    if EMAIL_RE.match(value.strip()):
+                        email_hits += 1
+                    if PHONE_CHARS_RE.match(value.strip()) and len(re.sub(r"\D", "", value)) >= 7:
+                        phone_hits += 1
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    numeric_hits += 1
+            n = max(1, len(sample))
+            date_ratio = date_hits / n
+            numeric_ratio = numeric_hits / n
+            email_ratio = email_hits / n
+            phone_ratio = phone_hits / n
+            kind = "text"
+            if is_email_hint or email_ratio >= 0.55:
+                kind = "email"
+            elif is_phone_hint or (phone_ratio >= 0.60 and not is_date_hint):
+                kind = "phone"
+            elif is_date_hint or (date_ratio >= 0.80 and not is_id_hint and not is_numeric_hint):
+                kind = "date"
+            elif (is_numeric_hint or numeric_ratio >= 0.88) and not is_id_hint:
+                kind = "numeric"
+            elif is_name_hint and not is_category_hint:
+                kind = "name"
+            elif is_category_hint:
+                kind = "category"
+            elif is_address_hint:
+                kind = "address"
+            profile.kind = kind
+            if kind == "numeric" and percent_hits >= max(1, int(0.35 * n)):
+                profile.percent = True
+            unit_values: dict[Any, str] = {}
+            for idx, value in series.items():
+                if _is_blank(value):
+                    continue
+                original = value
+                new = value
+                if isinstance(value, str):
+                    new = clean_text(value)
+                    if kind == "email":
+                        email = normalize_email(new)
+                        if email:
+                            new = email
+                    elif kind == "phone" and self.options.standardize_contacts:
+                        phone = normalize_phone(new, self.options.phone_region)
+                        if phone:
+                            new = phone
+                    elif kind == "date" and self.options.standardize_dates:
+                        parsed_date, fmt, ambiguous = parse_date_value(new, dayfirst)
+                        if parsed_date is not None and (not ambiguous or dayfirst is not None):
+                            new = parsed_date
+                        elif ambiguous:
+                            self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, new, "Ambiguous date preserved", "Date", "warning", "Set a day-first/month-first preference to resolve"))
+                    elif kind == "numeric" and self.options.standardize_numbers:
+                        number, unit, is_pct = parse_numeric(new)
+                        if number is not None:
+                            new = number
+                            if is_pct:
+                                new = number / 100.0
+                                profile.percent = True
+                            if unit and unit != "%":
+                                units_seen[unit] += 1
+                                unit_values[idx] = unit
+                    elif kind == "name" and self.options.title_case_names:
+                        new = smart_title_case(new)
+                    elif kind == "category":
+                        upper_count = sum(1 for s in sample if isinstance(s, str) and s.isupper())
+                        if upper_count >= max(2, int(0.6 * n)):
+                            new = smart_title_case(new)
+                elif isinstance(value, _dt.datetime) and kind == "date":
+                    new = value.date()
+                if new != original:
+                    df.at[idx, header] = new
+                    self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", original, new, "Normalized value", profile.kind, "info"))
+            if kind == "numeric" and self.options.parse_units and units_seen:
+                meaningful = [u for u in units_seen if u and u != "%"]
+                if meaningful and self.options.intensity != "Safe":
+                    unit_header = f"{header} Unit"
+                    if unit_header not in df.columns and unit_values:
+                        df[unit_header] = pd.Series(unit_values).reindex(df.index).fillna("")
+                        profile.unit = ", ".join(sorted(units_seen.keys()))
+                        profiles[unit_header] = ColumnProfile(name=unit_header, kind="unit", non_null=len(unit_values), missing=len(df) - len(unit_values), unique=len(set(unit_values.values())))
+                        self._add_audit(audits, AuditEntry(ws.title, 0, c_pos + 1, f"{get_column_letter(c_pos + 1)}1", "", unit_header, "Created unit column", "Unit", "info", "Units extracted from numeric values"))
+            if self.cancelled():
+                raise CleaningCancelled("Cleaning cancelled by user")
+            progress(12 + int(34 * c_pos / ncols), f"Normalising {header}...")
+        return profiles
+
+    def _exact_dedupe(self, ws, df: pd.DataFrame):
+        if df.empty:
+            return df, []
+        normalized = df.fillna("").astype(str)
+        for col in normalized.columns:
+            normalized[col] = normalized[col].str.strip().str.casefold()
+            normalized[col] = normalized[col].str.replace(r"\s+", " ", regex=True)
+        keys = pd.util.hash_pandas_object(normalized, index=False)
+        keep = "first" if str(self.options.keep_duplicates).lower().startswith("first") else "last"
+        duplicated = keys.duplicated(keep=keep)
+        duplicate_rows = list(df.index[duplicated])
+        audits: list[AuditEntry] = []
+        for idx in duplicate_rows:
+            self._add_audit(audits, AuditEntry(ws.title, int(idx), 1, f"A{idx}", "Duplicate row", "Removed", "Exact duplicate removed", "Duplicate", "warning", "Keep-first/keep-last controls which row survives"))
+        return df.loc[~duplicated].copy(), audits
+
+    def _fuzzy_categories(self, ws, df: pd.DataFrame, profiles: dict[str, ColumnProfile]) -> list[AuditEntry]:
+        audits: list[AuditEntry] = []
+        threshold = float(self.options.fuzzy_threshold)
+        for c_pos, header in enumerate(list(df.columns), start=1):
+            profile = profiles.get(header)
+            if profile is None or profile.kind not in ("category", "text", "name"):
+                continue
+            header_key = str(header).strip().casefold()
+            is_target = header_key in TARGET_CATEGORY_COLUMNS or bool(CATEGORY_HINT_RE.search(str(header)))
+            if not is_target and self.options.intensity != "Aggressive":
+                continue
+            series = df[header]
+            values = [v for v in series.tolist() if isinstance(v, str) and not _is_blank(v) and not v.startswith("=")]
+            if len(values) < 2:
+                continue
+            counts = Counter(values)
+            unique_values = list(counts.keys())
+            if len(unique_values) > 1800 or len(unique_values) < 2:
+                continue
+            if len(unique_values) > max(200, len(values) * 0.75):
+                continue
+            remove_suffix = any(term in header_key for term in ("company", "organization", "organisation", "supplier"))
+            norm_keys = [normalize_key(v, remove_legal_suffix=remove_suffix) for v in unique_values]
+            parent = list(range(len(unique_values)))
+            def find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+            def union(a: int, b: int) -> None:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+            exact_groups: dict[str, int] = {}
+            for i, key in enumerate(norm_keys):
+                if key in exact_groups:
+                    union(exact_groups[key], i)
+                else:
+                    exact_groups[key] = i
+            if fuzz is not None and rf_process is not None and len(unique_values) <= 1200:
+                try:
+                    matrix = rf_process.cdist(norm_keys, norm_keys, scorer=fuzz.token_sort_ratio, workers=-1)
+                except Exception:
+                    matrix = None
+                if matrix is not None:
+                    for i in range(len(unique_values)):
+                        a = norm_keys[i]
+                        if not a:
+                            continue
+                        sound_a = soundex(unique_values[i])
+                        for j in range(i + 1, len(unique_values)):
+                            b = norm_keys[j]
+                            if not b or min(len(a), len(b)) < 3:
+                                continue
+                            score = float(max(matrix[i][j], fuzz.token_set_ratio(a, b)))
+                            if sound_a and sound_a == soundex(unique_values[j]) and fuzz.ratio(a, b) >= 72:
+                                score = max(score, 90.0)
+                            if score >= threshold:
+                                if re.findall(r"\d+", a) != re.findall(r"\d+", b):
+                                    continue
+                                union(i, j)
+            groups: dict[int, list[int]] = defaultdict(list)
+            for i in range(len(unique_values)):
+                groups[find(i)].append(i)
+            for indices in groups.values():
+                if len(indices) < 2:
+                    continue
+                members = [unique_values[i] for i in indices]
+                total = sum(counts[m] for m in members)
+                representative = max(members, key=lambda v: (counts[v], len(v), v))
+                representative = representative.rstrip(" .,;:-")
+                if representative.isupper() and len(representative) > 4 and representative not in ACRONYMS:
+                    representative = smart_title_case(representative)
+                replacements = {m: representative for m in members if m != representative}
+                if not replacements:
+                    continue
+                for idx, value in series.items():
+                    if value in replacements:
+                        new_value = replacements[value]
+                        df.at[idx, header] = new_value
+                        self._add_audit(audits, AuditEntry(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", value, new_value, "Fuzzy entity merge", "Fuzzy match", "info", f"Similarity cluster: {total} records"))
+        return audits
+
+    def _outlier_scan(self, ws, df: pd.DataFrame, profiles: dict[str, ColumnProfile]) -> list[OutlierRecord]:
+        outliers: list[OutlierRecord] = []
+        for c_pos, header in enumerate(df.columns, start=1):
+            profile = profiles.get(header)
+            if profile and profile.kind in ("email", "phone", "date", "formula", "unit"):
+                continue
+            values = pd.to_numeric(df[header], errors="coerce")
+            valid = values.dropna()
+            if len(valid) < 4:
+                continue
+            if ID_HINT_RE.search(str(header)) or valid.nunique() <= 1:
+                continue
+            q1, q3 = float(valid.quantile(0.25)), float(valid.quantile(0.75))
+            iqr = q3 - q1
+            median = float(valid.median())
+            mad = float((valid - median).abs().median())
+            lower = q1 - 1.5 * iqr
+            upper = q3 + 1.5 * iqr
+            if self.options.intensity == "Safe":
+                lower = q1 - 3.0 * iqr
+                upper = q3 + 3.0 * iqr
+            lower_header = str(header).casefold()
+            nonnegative_only = any(term in lower_header for term in ("age", "price", "quantity", "qty", "units", "weight", "height", "stock"))
+            for idx, value in valid.items():
+                if nonnegative_only and value < 0:
+                    outliers.append(OutlierRecord(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", header, float(value), "Impossible Negative", "error", "Negative value in a non-negative measure"))
+                    continue
+                methods = []
+                if iqr > 0 and (value < lower or value > upper):
+                    methods.append("IQR")
+                if mad > 0:
+                    modified_z = 0.6745 * (value - median) / mad
+                    if abs(modified_z) > 3.5:
+                        methods.append("Modified Z-Score")
+                if methods:
+                    outliers.append(OutlierRecord(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", header, float(value), " + ".join(methods), "warning", f"Outside expected range ({lower:,.2f} to {upper:,.2f})"))
+        for c_pos, header in enumerate(df.columns, start=1):
+            if not ID_HINT_RE.search(str(header)):
+                continue
+            series = df[header].dropna().astype(str).str.strip()
+            series = series[series != ""]
+            counts = series.value_counts()
+            for idx, value in series.items():
+                if counts.get(value, 0) > 1:
+                    outliers.append(OutlierRecord(ws.title, int(idx), c_pos, f"{get_column_letter(c_pos)}{idx}", header, value, "Duplicate ID", "warning", f"{counts[value]} occurrences"))
+        return outliers
+
+    def _build_display_df(self, ws, vws, df: pd.DataFrame, source_columns: dict[str, int]) -> pd.DataFrame:
+        display = df.copy()
+        for header in df.columns:
+            if header not in source_columns:
+                continue
+            col = source_columns[header]
+            for idx, value in df[header].items():
+                if isinstance(value, str) and value.startswith("="):
+                    try:
+                        display.at[idx, header] = _display_formula_value(ws, vws, value, int(idx), col)
+                    except Exception:
+                        display.at[idx, header] = value
+        return display
+
+
+def _audit_outcome(outcome: SheetOutcome, row: int, col: int, before: Any, after: Any, action: str, category: str = "Upgrade") -> None:
+    outcome.audits.append(AuditEntry(outcome.name, row, col, f"{get_column_letter(col)}{row}", before, after, action, category, "info"))
+    outcome.upgrades_applied.append(action)
+
+
+def split_full_name(outcome: SheetOutcome) -> bool:
+    df = outcome.after_df
+    candidates = [c for c in df.columns if re.search(r"(full[ _-]?name|customer[ _-]?name|employee[ _-]?name|contact[ _-]?name|^name$)", str(c), re.I) and not re.search(r"company|user|file|sheet", str(c), re.I)]
+    if not candidates:
+        return False
+    source = candidates[0]
+    if "First Name" in df.columns and "Last Name" in df.columns:
+        return False
+    first_values: dict[Any, str] = {}
+    last_values: dict[Any, str] = {}
+    for idx, value in df[source].items():
+        if not isinstance(value, str) or _is_blank(value):
+            continue
+        text = re.sub(r"\s+", " ", value.strip())
+        if "," in text and text.count(",") == 1:
+            last, first = [p.strip() for p in text.split(",", 1)]
+        else:
+            parts = text.split(" ")
+            first = parts[0] if parts else ""
+            last = " ".join(parts[1:]) if len(parts) > 1 else ""
+        first_values[idx] = smart_title_case(first)
+        last_values[idx] = smart_title_case(last)
+    if not first_values:
+        return False
+    insert_at = list(df.columns).index(source) + 1
+    df.insert(insert_at, "First Name", pd.Series(first_values).reindex(df.index).fillna(""))
+    df.insert(insert_at + 1, "Last Name", pd.Series(last_values).reindex(df.index).fillna(""))
+    outcome.display_df = df.copy()
+    for idx in df.index:
+        _audit_outcome(outcome, int(idx), 1, "", first_values.get(idx, ""), f"Split name into First/Last Name ({source})")
+    return True
+
+
+def split_full_address(outcome: SheetOutcome) -> bool:
+    df = outcome.after_df
+    candidates = [c for c in df.columns if re.search(r"(full[ _-]?address|street[ _-]?address|address)", str(c), re.I)]
+    if not candidates:
+        return False
+    source = candidates[0]
+    if "Address Line" in df.columns and "City" in df.columns:
+        return False
+    line_vals: dict[Any, str] = {}
+    city_vals: dict[Any, str] = {}
+    state_vals: dict[Any, str] = {}
+    zip_vals: dict[Any, str] = {}
+    for idx, value in df[source].items():
+        if not isinstance(value, str) or _is_blank(value):
+            continue
+        parts = [p.strip() for p in value.split(",")]
+        line_vals[idx] = parts[0] if parts else ""
+        if len(parts) > 1:
+            city_vals[idx] = parts[1]
+        if len(parts) > 2:
+            state_zip = parts[2].split()
+            if state_zip:
+                state_vals[idx] = state_zip[0]
+                zip_vals[idx] = " ".join(state_zip[1:])
+    if not line_vals:
+        return False
+    insert_at = list(df.columns).index(source) + 1
+    for name, vals in (("Address Line", line_vals), ("City", city_vals), ("State", state_vals), ("Postal Code", zip_vals)):
+        if name not in df.columns:
+            df.insert(insert_at, name, pd.Series(vals).reindex(df.index).fillna(""))
+            insert_at += 1
+            _audit_outcome(outcome, 0, 1, "", name, f"Extracted {name} from {source}")
+    outcome.display_df = df.copy()
+    return True
+
+
+def add_live_summary_row(outcome: SheetOutcome) -> bool:
+    df = outcome.after_df
+    if df.empty or outcome.summary_row:
+        return False
+    numeric_cols = []
+    for col in df.columns:
+        values = pd.to_numeric(df[col], errors="coerce").dropna()
+        if len(values) >= 2 and not ID_HINT_RE.search(str(col)):
+            numeric_cols.append(col)
+    if not numeric_cols:
+        return False
+    row = {col: "" for col in df.columns}
+    first_col = df.columns[0]
+    row[first_col] = "TOTAL"
+    n = len(df)
+    for col in numeric_cols:
+        col_index = list(df.columns).index(col) + 1
+        letter = get_column_letter(col_index)
+        row[col] = f"=SUM({letter}2:{letter}{n + 1})"
+    df = df.astype(object)
+    df.loc["TOTAL", :] = row
+    outcome.after_df = df
+    if getattr(outcome, "display_df", None) is not None:
+        display = outcome.display_df.astype(object)
+        display.loc["TOTAL", :] = row
+        outcome.display_df = display
+    outcome.summary_row = True
+    _audit_outcome(outcome, n + 2, 1, "", "TOTAL", "Injected live SUM summary row")
+    return True
+
+
+def build_pivot_tables(outcome: SheetOutcome, max_tables: int = 3) -> int:
+    df = outcome.after_df
+    if df.empty:
+        return 0
+    numeric_cols = []
+    for col in df.columns:
+        vals = pd.to_numeric(df[col], errors="coerce").dropna()
+        if len(vals) >= 2 and not ID_HINT_RE.search(str(col)):
+            numeric_cols.append(col)
+    category_cols = []
+    for col in df.columns:
+        if col in numeric_cols:
+            continue
+        series = df[col].dropna().astype(str)
+        if 1 < series.nunique() <= 40 and series.str.len().mean() < 50:
+            category_cols.append(col)
+    built = 0
+    for cat in category_cols[:max_tables]:
+        if not numeric_cols:
+            break
+        try:
+            pivot = pd.pivot_table(df, index=cat, values=numeric_cols, aggfunc="sum", fill_value=0, margins=True, margins_name="Grand Total")
+            pivot = pivot.reset_index()
+            safe = re.sub(r"[^A-Za-z0-9_]+", "_", str(cat))[:25]
+            outcome.pivot_tables[f"Pivot_{safe}"] = pivot
+            built += 1
+        except Exception:
+            continue
+    if built:
+        outcome.upgrades_applied.append(f"Built {built} pivot-style summary tab(s)")
+    return built
+
+
+def apply_all_upgrades(outcome: SheetOutcome, split_names: bool = True, split_addresses: bool = True, summary: bool = True, pivots: bool = True) -> list[str]:
+    applied: list[str] = []
+    if split_names and split_full_name(outcome):
+        applied.append("Split Full Name")
+    if split_addresses and split_full_address(outcome):
+        applied.append("Split Address")
+    if summary and add_live_summary_row(outcome):
+        applied.append("Live summary row")
+    if pivots and build_pivot_tables(outcome):
+        applied.append("Pivot summary tabs")
+    if applied:
+        outcome.display_df = outcome.after_df.copy()
+    return applied
+
+
+def apply_ai_cleanup_actions(outcome: SheetOutcome, actions: list[dict[str, Any]]) -> int:
+    """Apply a user-approved, whitelisted AI cleanup plan to one sheet."""
+    if outcome is None or not actions:
+        return 0
+    changed = 0
+    valid = {str(c): c for c in outcome.after_df.columns}
+    for action in actions[:12]:
+        if not isinstance(action, dict):
+            continue
+        kind = str(action.get("type", "")).strip()
+        column = str(action.get("column", "")).strip()
+        if column not in valid:
+            continue
+        col_idx = list(outcome.after_df.columns).index(column) + 1
+        letter = get_column_letter(col_idx)
+        before_changed = changed
+        if kind == "trim_text":
+            for idx, value in outcome.after_df[column].items():
+                if isinstance(value, str):
+                    fixed = clean_text(value)
+                    if fixed != value:
+                        outcome.after_df.at[idx, column] = fixed
+                        outcome.display_df.at[idx, column] = fixed
+                        outcome.audits.append(AuditEntry(outcome.name, int(idx), col_idx, f"{letter}{idx}", value, fixed, "AI trim invisible characters", "AI", "info", "User-approved AI cleanup"))
+                        changed += 1
+        elif kind == "fill_blank":
+            fill = action.get("value")
+            if fill is not None and str(fill).strip():
+                series = outcome.after_df[column]
+                blanks = series.isna() | series.astype(str).str.strip().eq("")
+                for idx in series[blanks].index:
+                    old = series.at[idx]
+                    outcome.after_df.at[idx, column] = fill
+                    outcome.display_df.at[idx, column] = fill
+                    outcome.audits.append(AuditEntry(outcome.name, int(idx), col_idx, f"{letter}{idx}", old, fill, "AI fill missing value", "AI", "info", "User-approved AI cleanup"))
+                    changed += 1
+        elif kind == "normalize_case":
+            mode = str(action.get("mode", "title")).lower()
+            for idx, value in outcome.after_df[column].items():
+                if not isinstance(value, str):
+                    continue
+                fixed = smart_title_case(value) if mode == "title" else (value.upper() if mode == "upper" else value.lower())
+                if fixed != value:
+                    outcome.after_df.at[idx, column] = fixed
+                    outcome.display_df.at[idx, column] = fixed
+                    outcome.audits.append(AuditEntry(outcome.name, int(idx), col_idx, f"{letter}{idx}", value, fixed, f"AI normalize {mode} case", "AI", "info", "User-approved AI cleanup"))
+                    changed += 1
+        elif kind in ("normalize_category", "replace_values"):
+            mapping = action.get("mapping", {})
+            if isinstance(mapping, dict) and mapping:
+                changed += apply_ai_category_mapping(outcome, column, mapping)
+        if changed == before_changed:
+            continue
+    if changed and "AI cleanup" not in outcome.upgrades_applied:
+        outcome.upgrades_applied.append("AI cleanup")
+    return changed
+
+
+def create_ai_sheet_outcome(sheet_name: str, columns: list[str], rows: list[list[Any]], notes: str = "", used_names: Optional[set[str]] = None) -> SheetOutcome:
+    """Build a SheetOutcome for a fully AI-generated worksheet (already approved by the user)."""
+    clean_name = re.sub(r"[\\/*?\[\]:]", "", str(sheet_name or "AI_Sheet")).strip()[:31] or "AI_Sheet"
+    used = used_names or set()
+    base = clean_name
+    counter = 2
+    while clean_name.casefold() in {str(n).casefold() for n in used}:
+        suffix = f"_{counter}"
+        clean_name = (base[:31 - len(suffix)] + suffix)
+        counter += 1
+    cols = [str(c)[:80] or f"Column {i + 1}" for i, c in enumerate(columns)]
+    df = pd.DataFrame([list(r)[:len(cols)] for r in rows], columns=cols)
+    df = df.where(pd.notna(df), None)
+    source_columns = {str(c): i + 1 for i, c in enumerate(cols)}
+    outcome = SheetOutcome(
+        name=clean_name,
+        header_row=1,
+        source_headers=cols,
+        source_columns=source_columns,
+        before_df=df.copy(),
+        before_display_df=df.copy(),
+        after_df=df.copy(),
+        display_df=df.copy(),
+    )
+    outcome.stats["ai_generated"] = True
+    outcome.stats["ai_notes"] = notes
+    outcome.upgrades_applied.append("AI worksheet builder")
+    return outcome
+
+
+def apply_ai_category_mapping(outcome: SheetOutcome, column: str, mapping: dict[str, str]) -> int:
+    """Apply a user-approved AI mapping to a category column without any further API calls."""
+    if column not in outcome.after_df.columns or not mapping:
+        return 0
+    changed = 0
+    normalized = {str(k).strip().casefold(): str(v).strip() for k, v in mapping.items() if str(v).strip()}
+    for idx, value in outcome.after_df[column].items():
+        if not isinstance(value, str):
+            continue
+        target = normalized.get(value.strip().casefold())
+        if target and target != value:
+            before = value
+            outcome.after_df.at[idx, column] = target
+            outcome.display_df.at[idx, column] = target
+            outcome.audits.append(AuditEntry(outcome.name, int(idx), 1, f"A{idx}", before, target, "AI semantic standardization", "AI", "info", "User-requested BYOK operation"))
+            changed += 1
+    return changed
+
+
+__all__ = [
+    "CleanOptions", "DeepCleaner", "CleanReport", "SheetOutcome", "AuditEntry",
+    "OutlierRecord", "ColumnProfile", "CleaningCancelled", "smart_title_case",
+    "clean_text", "parse_date_value", "parse_numeric", "normalize_email",
+    "normalize_phone", "apply_all_upgrades", "apply_ai_category_mapping",
+    "split_full_name", "split_full_address", "add_live_summary_row", "build_pivot_tables",
+    "apply_ai_cleanup_actions", "create_ai_sheet_outcome",
+]
+
+
+
+
+

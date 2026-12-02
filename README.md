@@ -1,0 +1,207 @@
+# Gridsmith Studio
+
+**Industrial-strength, 100% offline Excel cleanup for Windows.**
+
+Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, scores data health, and exports a styled multi-tab workbook. All core engines run locally. No API key, no internet connection, and no telemetry are required. An optional BYOK AI plugin adds approved clean-up plans, prompt-to-worksheet generation, a read-only bug review, semantic category grouping, executive briefings, and plain-English formula generation.
+
+---
+
+## What it does
+
+| Engine | Capability |
+| --- | --- |
+| Formula Doctor | Detects syntax typos, unclosed parentheses, mismatched quotes, broken references, off-by-one ranges, and hardcoded overrides. Wraps risky formulas in `IFERROR`, expands short aggregate ranges, restores hardcoded cells, and can flatten formulas to cached values. |
+| Deep Cleaner | Promotes headers, unmerges and fills merged bands, removes ghost rows/columns and invisible characters, repairs mojibake, normalizes dates/currencies/units/emails/phones/names, deduplicates exact and fuzzy matches, and audits IQR / modified Z-score / negative / duplicate-ID anomalies. |
+| Analyzer | Computes a weighted Data Health Score, before/after deltas, a missing-cell map, outlier breakdown, prioritized review list, and executive narrative. |
+| Exporter | Produces a styled `.xlsx` with `Cleaned_Data`, `Formula_Audit`, `Cleanup_Audit`, `Executive_Summary`, and optional pivot tabs. Includes filters, frozen headers, column widths, live formulas, and outlier highlighting. |
+| Optional AI | Google Gemini, Groq, OpenRouter, OpenAI, or any OpenAI-compatible endpoint (Ollama, LM Studio, DeepSeek). Keys are encrypted with Windows DPAPI. Disabled by default. |
+
+---
+
+## Two ways to run it
+
+1. **Portable EXE (recommended):** double-click `dist\Gridsmith_Studio.exe`. No Python, no install, no administrator rights. The one-file bundle unpacks to `D:\Gridsmith-Studio\.cache\runtime` on first launch, so temporary files never fill the C: drive.
+2. **From source:** follow the setup below.
+
+---
+
+## System requirements
+
+- Windows 10 or 11 (64-bit)
+- Python **3.12** for the source install (the packaged EXE has no Python requirement)
+- Microsoft Excel is **not** required to clean files; Excel or LibreOffice is only needed to view the exported workbook
+- ~1.5 GB free disk space for the virtual environment and build
+
+---
+
+## Setup from source (step by step)
+
+1. **Install Python 3.12 x64** from [python.org](https://www.python.org/downloads/) and tick *Add python.exe to PATH*.
+2. **Open PowerShell** and clone the repo onto the drive you want to use (this guide uses `D:\Gridsmith-Studio`):
+
+   ```powershell
+   git clone https://github.com/jawadCircuit/gridsmith-studio.git Gridsmith-Studio
+   cd Gridsmith-Studio
+   ```
+
+3. **Create and activate a virtual environment:**
+
+   ```powershell
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+
+   If PowerShell refuses to activate, run `Set-ExecutionPolicy -Scope Process Bypass` once in that window.
+
+4. **Point temp and pip cache at the same drive** (this matters on small C: drives):
+
+   ```powershell
+   $env:TEMP = "D:\Gridsmith-Studio\.cache\tmp"
+   $env:TMP = $env:TEMP
+   $env:PIP_CACHE_DIR = "D:\Gridsmith-Studio\.pip-cache"
+   New-Item -ItemType Directory -Force $env:TEMP, $env:PIP_CACHE_DIR | Out-Null
+   ```
+
+5. **Install pinned dependencies:**
+
+   ```powershell
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements.txt
+   ```
+
+6. **Launch the app:**
+
+   ```powershell
+   python main.py
+   ```
+
+7. Click **Generate Nightmare Demo**, then **RUN DEEP CLEAN** to populate every tab and engine.
+
+---
+
+## Using the app
+
+1. **Load:** drag an `.xlsx` / `.xlsm` onto the drop zone, or click the zone to browse. Clicking always works even if another app is holding the drag-and-drop channel.
+2. **Choose sheets:** all sheets are selected by default; untick any sheet you do not want to touch. Use the per-sheet dropdown on the Diff Grid tab to review each sheet.
+3. **Pick intensity:**
+   - **Safe** - conservative repairs and exact dedupe only.
+   - **Balanced** - recommended; fuzzy dedupe, date/currency normalization, outlier flags.
+   - **Aggressive** - maximum normalization and near-duplicate clustering. Review the audit before you ship the file.
+4. **Formula policy:** keep live formulas (default) or flatten to cached values. Restore hardcoded formula cells only when you explicitly opt in.
+5. **RUN DEEP CLEAN**, then review:
+   - **Diff Grid** - health cards plus before/after rows with teal edits and amber outlier flags.
+   - **Formula Audit** - every formula, issue, repair, and hardcoded override, with per-sheet filtering.
+   - **Charts & Insights** - health delta, largest blank columns, executive readout, outlier methods.
+   - **One-Click Upgrades** - split full names/addresses, inject a live `SUM` row, add pivot tabs.
+6. **EXPORT** writes a new `.xlsx`. Your original file is never modified.
+
+### Guarantees
+
+
+- Outliers are **flagged, never deleted**. Duplicate rows are removed only under the active intensity policy.
+- Large workbooks are loaded and cleaned on worker threads; the UI stays responsive and shows live progress.
+- Nothing is uploaded, phoned home, or logged remotely.
+
+---
+
+## Optional BYOK AI plugin
+
+The plugin is **off by default** and is not imported by the cleaning engines. To enable it:
+
+1. Click the **AI: OFF** pill in the top-right corner.
+2. Choose a provider. Base URL and model are pre-filled:
+
+   | Provider | Default endpoint | Default model |
+   | --- | --- | --- |
+   | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.0-flash` |
+   | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
+   | OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
+   | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
+   | Custom | `http://localhost:11434/v1` | `llama3.2` |
+
+3. Enter the API key. It is encrypted with Windows DPAPI before being written to `config.json` next to the app. The plaintext key is never logged or transmitted anywhere except to the provider you chose.
+4. Click **Test Connection**, then **Save & Enable**.
+
+Available AI actions:
+
+- **AI Clean-Up Plan** - sends a compact column profile (headers, dtypes, blanks, a few sample values) and receives a short whitelisted plan: normalize category values, fill blanks, trim invisible characters, change case, or replace values. You preview every action and nothing changes until you press Apply.
+- **Build New Worksheet from Prompt** - drafts a brand-new sheet from a plain-English brief (3-8 columns, 5-25 rows, optional `=` formulas), shows a preview, then runs the offline cleaner on the approved draft and adds it to the export.
+- **Find Bugs with AI** - sends the deterministic audit evidence (formula issues, hardcoded cells, structural counts, outlier samples) and returns a read-only BUGS / RISKS / FIX ORDER report. It never edits cells.
+- **Generate Executive Briefing** - adds a plain-English summary under Charts & Insights.
+- **Standardize Category** - sends only the selected column values and asks for confirmation before applying the mapping.
+- **Generate Formula from Plain English** - describes what you want, returns an Excel formula, and copies it to the clipboard.
+
+Custom/local endpoints (Ollama, LM Studio, vLLM) may not need a key; the Custom provider accepts a blank key.
+
+---
+
+## Build the standalone EXE
+
+From the project root in the activated venv:
+
+```powershell
+.\build_exe.ps1
+```
+
+Or double-click `build_exe.bat`. The script forces temp, matplotlib cache, and the PyInstaller cache onto the project drive, then runs:
+
+```powershell
+python -m PyInstaller --noconfirm --clean Gridsmith_Studio.spec
+```
+
+Output:
+
+```
+D:\Gridsmith-Studio\dist\Gridsmith_Studio.exe
+```
+
+Logs are written to `build_log.txt` and `build_error.txt` in the project root.
+
+### Build troubleshooting
+
+- **No space on C:** - the script already redirects `TEMP`, `TMP`, `MPLCONFIGDIR`, and `PYINSTALLER_CONFIG_DIR` to `build\` and `.pip-cache\` inside the project.
+- **EXE exits immediately on a full C: drive** - the one-file runtime unpacks to `D:\Gridsmith-Studio\.cache\runtime`, never to C:. Keep that folder on the D: drive and leave ~500 MB free. The `_MEIxxxx` subfolder is removed when the app exits normally.
+- **Antivirus blocks the EXE** - allow-list `dist\Gridsmith_Studio.exe`; unsigned one-file PyInstaller executables are sometimes flagged heuristically.
+- **`tkdnd` missing at runtime** - rebuild; the spec uses `collect_all("tkinterdnd2")` so the native `tkdnd` folder ships with the app.
+- **`ModuleNotFoundError: formulas` / `xlcalculator`** - optional engines; they are not required by the shipped spec. Only `requirements.txt` packages are needed.
+
+---
+
+## Project layout
+
+```
+Gridsmith-Studio/
+  main.py                  CustomTkinter UI and orchestration
+  formula_doctor.py        Formula audit and repair engine
+  deep_cleaner.py          Structural + content cleaning engine
+  analyzer.py              Health scoring and insights
+  ai_plugin.py             Optional BYOK plugin (isolated, opt-in)
+  exporter.py              Styled multi-tab XLSX writer
+  sample_generator.py      Nightmare_Audit_Demo.xlsx generator
+  requirements.txt         Pinned Python 3.12 dependencies
+  Gridsmith_Studio.spec PyInstaller one-file build
+  build_exe.ps1            Reproducible build script
+  build_exe.bat            Double-click build wrapper
+  assets/                  App icon (ICO + PNG)
+  Nightmare_Audit_Demo.xlsx Demo workbook
+  dist/Gridsmith_Studio.exe Standalone application
+```
+
+---
+
+## Verification checklist
+
+```powershell
+python -m py_compile main.py formula_doctor.py deep_cleaner.py analyzer.py ai_plugin.py exporter.py sample_generator.py
+python sample_generator.py
+python main.py
+```
+
+1. Load `Nightmare_Audit_Demo.xlsx`.
+2. Run **Balanced** with formulas preserved.
+3. Confirm all four tabs populate and the health score improves.
+4. Export and open the `.xlsx`; verify `Cleaned_Data`, `Executive_Summary`, `Formula_Audit`, and `Cleanup_Audit`.
+
+---
+
+Built for analysts who need clean data without shipping it to the cloud.

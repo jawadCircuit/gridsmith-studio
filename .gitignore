@@ -1,0 +1,35 @@
+# Virtual environments
+.venv/
+venv/
+.venv*/
+
+# Build artifacts
+build/
+dist/
+*.spec.bak
+
+# Caches (temp, pip, PyInstaller, matplotlib) - always local
+.cache/
+.pip-cache/
+.pip_cache/
+.tmp/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local AI settings (contains an encrypted BYOK key - never commit)
+config.json
+ai_plugin_config.json
+
+# Output workbooks
+*_CLEANED.xlsx
+Gridsmith_Output.xlsx
+~$*.xlsx
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+build_log.txt
+build_error.txt
