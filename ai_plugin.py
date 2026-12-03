@@ -15,7 +15,7 @@ from typing import Any, Optional
 PROVIDERS = {
     "Gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-2.0-flash",
+        "model": "gemini-2.5-flash",
     },
     "Groq": {
         "base_url": "https://api.groq.com/openai/v1",
@@ -187,14 +187,33 @@ class AIPlugin:
             "model": self.config.effective_model(),
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
+            "max_completion_tokens": self.config.max_tokens,
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         try:
             response = client.chat.completions.create(**kwargs)
         except Exception as exc:
-            raise AIPluginError(self._friendly_error(exc)) from exc
+            # Many OpenAI-compatible providers reject optional knobs. Retry once
+            # with the rejected knob removed instead of failing the whole feature.
+            message = str(exc).lower()
+            retry = False
+            if "max_completion_tokens" in message:
+                kwargs.pop("max_completion_tokens", None)
+                kwargs["max_tokens"] = self.config.max_tokens
+                retry = True
+            if "response_format" in message or ("json" in message and json_mode):
+                if kwargs.pop("response_format", None) is not None:
+                    retry = True
+            if "temperature" in message and "unsupported" in message:
+                kwargs.pop("temperature", None)
+                retry = True
+            if not retry:
+                raise AIPluginError(self._friendly_error(exc)) from exc
+            try:
+                response = client.chat.completions.create(**kwargs)
+            except Exception as retry_exc:
+                raise AIPluginError(self._friendly_error(retry_exc)) from retry_exc
         if not response.choices:
             raise AIPluginError("The AI provider returned an empty response.")
         return (response.choices[0].message.content or "").strip()
@@ -396,6 +415,29 @@ class AIPlugin:
         )
         user = "Audit findings:\n" + json.dumps(audit_payload, ensure_ascii=False, indent=2, default=str)
         return self._chat(system, user)
+
+
+    def chat_reply(self, history: list[dict[str, str]], context: str) -> str:
+        """Free-form assistant turn for the Ask AI sidebar."""
+        system = (
+            "You are Gridsmith, an offline-first Excel data-quality assistant inside a Windows app. "
+            "Be concise and practical. You may explain audit findings, propose a safe fix order, draft Excel "
+            "formulas, and answer questions about the supplied workbook context. Never invent cells, sheets, "
+            "or numbers that are not in the context. If the context is empty, say the workbook is not loaded yet. "
+            "Keep answers under 200 words unless asked for detail. Plain text only."
+        )
+        if context.strip():
+            system += "\n\nWorkbook context (trusted app data):\n" + context
+        turns: list[str] = []
+        for item in history[-12:]:
+            role = item.get("role")
+            content = str(item.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                who = "User" if role == "user" else "Gridsmith"
+                turns.append(f"{who}: {content}")
+        if not turns:
+            raise AIPluginError("Type a question first.")
+        return self._chat(system, "Conversation:\n" + "\n".join(turns))
 
 
 __all__ = ["AIPlugin", "AIConfig", "AIPluginError", "PROVIDERS", "CONFIG_FILENAME"]

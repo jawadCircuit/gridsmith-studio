@@ -106,12 +106,14 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
     def __init__(self):
         ctk.CTk.__init__(self)
         self.title("Gridsmith Studio")
-        self.geometry("1440x900")
-        self.minsize(1120, 720)
-        self.update_idletasks()
-        _x = max(0, (self.winfo_screenwidth() - 1440) // 2)
-        _y = max(0, (self.winfo_screenheight() - 900) // 2 - 18)
-        self.geometry(f"1440x900+{_x}+{_y}")
+        _sw = self.winfo_screenwidth()
+        _sh = self.winfo_screenheight()
+        _w = min(1440, max(1120, _sw - 60))
+        _h = min(900, max(700, _sh - 80))
+        _x = max(0, (_sw - _w) // 2)
+        _y = max(0, (_sh - _h) // 2 - 24)
+        self.geometry(f"{_w}x{_h}+{_x}+{_y}")
+        self.minsize(1060, 680)
         self.configure(fg_color=BG)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         try:
@@ -141,6 +143,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._diff_mode = "Cleaned"
         self._preview_rows = 500
         self._preview_all = False
+        self.chat_messages: list[dict[str, str]] = []
+        self._chat_busy = False
         self._ui_queue: queue.Queue = queue.Queue()
         self._chart_canvas = None
         self._build_fonts()
@@ -188,71 +192,221 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
     def _build_body(self):
         body = self.body = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         body.pack(fill="both", expand=True, padx=14, pady=(12, 8))
-        self.sidebar = ctk.CTkFrame(body, width=330, corner_radius=14, fg_color=PANEL, border_width=1, border_color=BORDER)
+        self.sidebar = ctk.CTkFrame(body, width=372, corner_radius=14, fg_color=PANEL, border_width=1, border_color=BORDER)
         self.sidebar.pack(side="left", fill="y", padx=(0, 12))
         self.sidebar.pack_propagate(False)
         self._build_sidebar()
         self.main = ctk.CTkFrame(body, corner_radius=14, fg_color=PANEL, border_width=1, border_color=BORDER)
         self.main.pack(side="left", fill="both", expand=True)
+        self._build_primary_bar()
         self._build_tabs()
 
     def _build_sidebar(self):
-        ctk.CTkLabel(self.sidebar, text="1  LOAD WORKBOOK", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=18, pady=(18, 6))
-        self.drop = ctk.CTkFrame(self.sidebar, height=122, corner_radius=12, fg_color=PANEL_2, border_width=1, border_color=BORDER)
-        self.drop.pack(fill="x", padx=14)
+        self.sidebar_mode = ctk.CTkSegmentedButton(
+        self.sidebar, values=["CLEAN", "ASK AI"], height=34, font=self.f_small,
+            selected_color=ACCENT, selected_hover_color=ACCENT_2, unselected_color=PANEL_2,
+            fg_color=PANEL_2, text_color=TEXT, command=self._show_sidebar,
+        )
+        self.sidebar_mode.pack(fill="x", padx=12, pady=(12, 6))
+        self.sidebar_mode.set("CLEAN")
+        self.sidebar_pages = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        self.sidebar_pages.pack(fill="both", expand=True)
+        self.clean_page = ctk.CTkFrame(self.sidebar_pages, fg_color="transparent")
+        self.chat_page = ctk.CTkScrollableFrame(self.sidebar_pages, fg_color="transparent", width=320)
+        self._build_clean_page()
+        self._build_chat_page()
+        self.clean_page.pack(fill="both", expand=True)
+
+    def _build_clean_page(self):
+        page = self.clean_page
+        action = ctk.CTkFrame(page, fg_color="transparent")
+        action.pack(side="bottom", fill="x", padx=12, pady=(6, 8))
+        self.progress = ctk.CTkProgressBar(action, height=6, progress_color=ACCENT, fg_color=PANEL_3)
+        self.progress.pack(fill="x", pady=(0, 2))
+        self.progress.set(0)
+        self.progress_label = ctk.CTkLabel(action, text="Ready. Load a workbook to begin.", font=self.f_tiny, text_color=MUTED, anchor="w", wraplength=310)
+        self.progress_label.pack(fill="x", pady=(0, 4))
+        button_row = ctk.CTkFrame(action, fg_color="transparent")
+        button_row.pack(fill="x", pady=(2, 0))
+        self.run_btn = ctk.CTkButton(button_row, text="RUN DEEP CLEAN", height=42, corner_radius=10, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=ctk.CTkFont(size=13, weight="bold"), command=self._run_clean)
+        self.run_btn.pack(side="left", fill="x", expand=True)
+        self.export_btn = ctk.CTkButton(button_row, text="EXPORT", width=82, height=42, corner_radius=10, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, font=ctk.CTkFont(size=11, weight="bold"), command=self._export, state="disabled")
+        self.export_btn.pack(side="right", padx=(6, 0))
+
+        ctk.CTkLabel(page, text="1 LOAD WORKBOOK", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=16, pady=(6, 4))
+        self.drop = ctk.CTkFrame(page, height=108, corner_radius=12, fg_color=PANEL_2, border_width=1, border_color=BORDER)
+        self.drop.pack(fill="x", padx=12)
         self.drop.pack_propagate(False)
-        self.drop_icon = ctk.CTkLabel(self.drop, text="[ + ]", font=ctk.CTkFont(size=26, weight="bold"), text_color=ACCENT)
-        self.drop_icon.pack(pady=(10, 2))
+        self.drop_icon = ctk.CTkLabel(self.drop, text="[ + ]", font=ctk.CTkFont(size=24, weight="bold"), text_color=ACCENT)
+        self.drop_icon.pack(pady=(7, 0))
         self.drop_title = ctk.CTkLabel(self.drop, text="Drop .xlsx / .xlsm here", font=self.f_h2, text_color=TEXT)
         self.drop_title.pack()
-        self.drop_sub = ctk.CTkLabel(self.drop, text="or click to browse  |  files never leave this PC", font=self.f_tiny, text_color=MUTED)
-        self.drop_sub.pack(pady=(2, 0))
+        self.drop_sub = ctk.CTkLabel(self.drop, text="or click to browse | files never leave this PC", font=self.f_tiny, text_color=MUTED)
+        self.drop_sub.pack(pady=(1, 0))
         self.file_label = ctk.CTkLabel(self.drop, text="No workbook loaded", font=self.f_small, text_color=ACCENT)
-        self.file_label.pack(pady=(4, 0))
+        self.file_label.pack(pady=(2, 0))
         for widget in (self.drop, self.drop_icon, self.drop_title, self.drop_sub, self.file_label):
             widget.bind("<Button-1>", lambda _e: self._browse())
-        ctk.CTkLabel(self.sidebar, text="2  SHEETS", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=18, pady=(14, 4))
-        sheet_head = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        sheet_head.pack(fill="x", padx=18)
+        ctk.CTkLabel(page, text="2 SHEETS", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=16, pady=(10, 2))
+        sheet_head = ctk.CTkFrame(page, fg_color="transparent")
+        sheet_head.pack(fill="x", padx=16)
         self.all_switch = ctk.CTkSwitch(sheet_head, text="All sheets", font=self.f_small, command=self._toggle_all, progress_color=ACCENT, button_color=TEXT, text_color=TEXT)
         self.all_switch.pack(side="left")
         self.sheet_count = ctk.CTkLabel(sheet_head, text="0", font=self.f_small, text_color=MUTED)
         self.sheet_count.pack(side="right")
-        self.sheet_scroll = ctk.CTkScrollableFrame(self.sidebar, height=106, fg_color=PANEL_2, corner_radius=10, border_width=1, border_color=BORDER)
-        self.sheet_scroll.pack(fill="x", padx=14, pady=(6, 0))
+        self.sheet_scroll = ctk.CTkScrollableFrame(page, height=64, fg_color=PANEL_2, corner_radius=10, border_width=1, border_color=BORDER)
+        self.sheet_scroll.pack(fill="both", expand=True, padx=12, pady=(4, 0))
         self.empty_sheets = ctk.CTkLabel(self.sheet_scroll, text="Load a workbook to choose sheets", font=self.f_tiny, text_color=MUTED)
-        self.empty_sheets.pack(pady=18)
-        ctk.CTkLabel(self.sidebar, text="3  CLEANING INTENSITY", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=18, pady=(14, 4))
-        self.intensity = ctk.CTkSegmentedButton(self.sidebar, values=["Safe", "Balanced", "Aggressive"], height=34, font=self.f_small, selected_color=ACCENT, selected_hover_color=ACCENT_2, unselected_color=PANEL_2, fg_color=PANEL_2, text_color=TEXT)
-        self.intensity.pack(fill="x", padx=14)
+        self.empty_sheets.pack(pady=12)
+        ctk.CTkLabel(page, text="3 CLEANING INTENSITY", font=self.f_tiny, text_color=MUTED).pack(anchor="w", padx=16, pady=(10, 2))
+        self.intensity = ctk.CTkSegmentedButton(page, values=["Safe", "Balanced", "Aggressive"], height=32, font=self.f_small, selected_color=ACCENT, selected_hover_color=ACCENT_2, unselected_color=PANEL_2, fg_color=PANEL_2, text_color=TEXT)
+        self.intensity.pack(fill="x", padx=12)
         self.intensity.set("Balanced")
-        self.date_order_label = ctk.CTkLabel(self.sidebar, text="Date order", font=self.f_small, text_color=MUTED)
-        self.date_order_label.pack(anchor="w", padx=14, pady=(10, 2))
-        self.date_order = ctk.CTkOptionMenu(self.sidebar, values=["Auto (day first)", "Day first", "Month first"], height=32, font=self.f_small, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
-        self.date_order.pack(fill="x", padx=14)
+        self.date_order_label = ctk.CTkLabel(page, text="Date order", font=self.f_small, text_color=MUTED)
+        self.date_order_label.pack(anchor="w", padx=14, pady=(8, 1))
+        self.date_order = ctk.CTkOptionMenu(page, values=["Auto (day first)", "Day first", "Month first"], height=30, font=self.f_small, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
+        self.date_order.pack(fill="x", padx=12)
         self.date_order.set("Auto (day first)")
-        options = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        options.pack(fill="x", padx=18, pady=(12, 0))
+        options = ctk.CTkFrame(page, fg_color="transparent")
+        options.pack(fill="x", padx=14, pady=(8, 0))
         self.formula_var = ctk.BooleanVar(value=True)
         self.formula_switch = ctk.CTkSwitch(options, text="Repair formulas", variable=self.formula_var, font=self.f_small, progress_color=ACCENT, button_color=TEXT, text_color=TEXT)
         self.formula_switch.pack(anchor="w")
-        self.formula_mode = ctk.CTkOptionMenu(options, values=["Preserve & Repair Live Formulas", "Flatten to Cached Values"], font=self.f_small, dropdown_font=self.f_small, height=32, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
-        self.formula_mode.pack(fill="x", pady=(6, 0))
+        self.formula_mode = ctk.CTkOptionMenu(options, values=["Preserve & Repair Live Formulas", "Flatten to Cached Values"], font=self.f_small, dropdown_font=self.f_small, height=30, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
+        self.formula_mode.pack(fill="x", pady=(4, 0))
         self.restore_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(options, text="Restore hardcoded formula cells", variable=self.restore_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(8, 0))
-        action = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        action.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
-        self.progress = ctk.CTkProgressBar(action, height=7, progress_color=ACCENT, fg_color=PANEL_3)
-        self.progress.pack(fill="x", pady=(0, 3))
-        self.progress.set(0)
-        self.progress_label = ctk.CTkLabel(action, text="Ready. Load a workbook to begin.", font=self.f_tiny, text_color=MUTED, anchor="w")
-        self.progress_label.pack(fill="x", pady=(0, 6))
-        button_row = ctk.CTkFrame(action, fg_color="transparent")
-        button_row.pack(fill="x", pady=(2, 0))
-        self.run_btn = ctk.CTkButton(button_row, text="RUN DEEP CLEAN", height=44, corner_radius=10, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=ctk.CTkFont(size=14, weight="bold"), command=self._run_clean)
-        self.run_btn.pack(side="left", fill="x", expand=True)
-        self.export_btn = ctk.CTkButton(button_row, text="EXPORT", width=90, height=44, corner_radius=10, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, font=ctk.CTkFont(size=12, weight="bold"), command=self._export, state="disabled")
-        self.export_btn.pack(side="right", padx=(8, 0))
+        ctk.CTkCheckBox(options, text="Restore hardcoded formula cells", variable=self.restore_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
+
+    def _build_chat_page(self):
+        page = self.chat_page
+        ctk.CTkLabel(page, text="ASK GRIDSMITH", font=self.f_h1, text_color=TEXT).pack(anchor="w", padx=14, pady=(4, 0))
+        ctk.CTkLabel(page, text="Optional AI. Your data stays on this PC unless you send it to your own provider.", font=self.f_tiny, text_color=MUTED, wraplength=310, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+        self.chat_log = ctk.CTkTextbox(page, height=190, font=self.f_small, fg_color=PANEL_2, text_color=TEXT, border_width=1, border_color=BORDER, wrap="word")
+        self.chat_log.pack(fill="x", padx=10, pady=(0, 6))
+        self.chat_log.configure(state="disabled")
+        quick = ctk.CTkFrame(page, fg_color="transparent")
+        quick.pack(fill="x", padx=10)
+        for label, prompt in (("Summarize", "Summarize the current workbook and its main data-quality risks."), ("Fix order", "Give me the safest fix order for this workbook.")):
+            ctk.CTkButton(quick, text=label, height=26, font=self.f_tiny, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, command=lambda p=prompt: self._chat_quick(p)).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        tools = ctk.CTkFrame(page, fg_color="transparent")
+        tools.pack(fill="x", padx=10, pady=(0, 4))
+        self.ai_tool_menu = ctk.CTkOptionMenu(tools, values=["AI TOOLS", "Briefing", "Semantic mapping", "Formula", "AI clean-up", "New worksheet", "Bug review"], width=150, height=27, font=self.f_tiny, dropdown_font=self.f_tiny, fg_color=PANEL_3, button_color=BORDER, button_hover_color=BORDER, text_color=TEXT, command=self._run_ai_tool)
+        self.ai_tool_menu.pack(side="left")
+        self.ai_column_menu = ctk.CTkOptionMenu(tools, values=["No category column"], width=150, height=27, font=self.f_tiny, dropdown_font=self.f_tiny, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=MUTED)
+        self.ai_column_menu.pack(side="right", padx=(4, 0))
+        self.chat_entry = ctk.CTkTextbox(page, height=54, font=self.f_small, fg_color=PANEL_2, text_color=TEXT, border_width=1, border_color=BORDER, wrap="word")
+        self.chat_entry.pack(fill="x", padx=10, pady=(6, 4))
+        send_row = ctk.CTkFrame(page, fg_color="transparent")
+        send_row.pack(fill="x", padx=10, pady=(0, 4))
+        ctk.CTkButton(send_row, text="AI SETUP", width=88, height=30, font=self.f_small, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, command=self._open_ai_dialog).pack(side="left")
+        self.chat_send_btn = ctk.CTkButton(send_row, text="SEND", height=30, font=ctk.CTkFont(size=11, weight="bold"), fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, command=self._chat_send)
+        self.chat_send_btn.pack(side="right", fill="x", expand=True, padx=(6, 0))
+        self.ai_chat_status = ctk.CTkLabel(page, text="AI is off. Connect a provider to chat.", font=self.f_tiny, text_color=MUTED, anchor="w", wraplength=310, justify="left")
+        self.ai_chat_status.pack(fill="x", padx=12, pady=(0, 6))
+        self.ai_status = self.ai_chat_status
+        self.chat_entry.bind("<Control-Return>", lambda _e: self._chat_send())
+        self._chat_append("Gridsmith", "I can explain the audit, suggest a safe fix order, draft formulas, or answer questions about this workbook. Connect your own provider in AI SETUP when you are ready.")
+
+    def _show_sidebar(self, mode: str):
+        if mode == "ASK AI":
+            self.clean_page.pack_forget()
+            self.chat_page.pack(fill="both", expand=True)
+            self._refresh_chat_status()
+        else:
+            self.chat_page.pack_forget()
+            self.clean_page.pack(fill="both", expand=True)
+
+    def _chat_append(self, who: str, text: str):
+        self.chat_log.configure(state="normal")
+        self.chat_log.insert("end", f"{who}\n{text}\n\n")
+        self.chat_log.see("end")
+        self.chat_log.configure(state="disabled")
+
+    def _refresh_chat_status(self):
+        ready = self._ai_config_ready()
+        self.ai_chat_status.configure(text=("AI connected. Ask anything about this workbook." if ready else "AI is off. Open AI SETUP, paste one key, and press Save & Test."), text_color=GREEN if ready else MUTED)
+
+    def _chat_quick(self, prompt: str):
+        self.chat_entry.delete("1.0", "end")
+        self.chat_entry.insert("1.0", prompt)
+        self._chat_send()
+
+    def _chat_context(self) -> str:
+        parts = []
+        if self.path is not None:
+            parts.append(f"Workbook: {self.path.name}")
+        if self.analysis is not None:
+            a = self.analysis
+            parts.append(f"Rows: {a.rows:,} | Columns: {a.columns:,} | Health: {a.health_before:.1f}% -> {a.health_after:.1f}%")
+            parts.append("Sheets: " + ", ".join(s.name for s in a.sheets[:12]))
+            parts.append(f"Missing cells: {a.missing_values:,} | Duplicate rows: {a.duplicate_rows:,} | Formulas: {a.formulas:,} | Broken formulas: {a.formula_broken:,} | Outliers: {a.outliers:,}")
+        if self.current_outcome is not None:
+            o = self.current_outcome
+            parts.append(f"Active sheet: {o.name} | Rows after clean: {len(o.after_df):,} | Changes: {len(o.audits):,}")
+            if o.structural:
+                parts.append("Structural notes: " + "; ".join(str(s) for s in o.structural[:6]))
+            cols = [str(c) for c in o.after_df.columns[:18]]
+            parts.append("Columns: " + ", ".join(cols))
+        if self.formula_report is not None:
+            f = self.formula_report
+            parts.append(f"Formula audit: {f.formulas_found:,} found, {f.broken:,} broken, {f.repaired:,} repaired")
+        return "\n".join(parts)
+
+    def _chat_send(self):
+        text = self.chat_entry.get("1.0", "end").strip()
+        if not text:
+            return
+        if not self._ai_config_ready():
+            self.ai_chat_status.configure(text="Connect a provider first: AI SETUP, paste key, Save & Test.", text_color=AMBER)
+            self._open_ai_dialog()
+            return
+        if getattr(self, "_chat_busy", False):
+            return
+        self._chat_busy = True
+        self.chat_send_btn.configure(state="disabled", text="THINKING...")
+        self.chat_entry.delete("1.0", "end")
+        self._chat_append("You", text)
+        self.chat_messages.append({"role": "user", "content": text})
+        history = list(self.chat_messages[-12:])
+        context = self._chat_context()
+        def work():
+            try:
+                reply = self.ai.chat_reply(history, context)
+                self._ui_queue.put(("ai_chat", reply))
+            except Exception as exc:
+                self._ui_queue.put(("ai_chat_fail", str(exc)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _chat_done(self, text):
+        self._chat_busy = False
+        self.chat_send_btn.configure(state="normal", text="SEND")
+        reply = str(text).strip() or "The model returned an empty reply."
+        self.chat_messages.append({"role": "assistant", "content": reply})
+        self._chat_append("Gridsmith", reply)
+        self.ai_chat_status.configure(text="Connected.", text_color=GREEN)
+
+    def _chat_fail(self, message):
+        self._chat_busy = False
+        self.chat_send_btn.configure(state="normal", text="SEND")
+        self.ai_chat_status.configure(text=str(message)[:220], text_color=RED)
+        self._chat_append("Gridsmith", f"Request failed: {message}")
+
+    def _build_primary_bar(self):
+        bar = ctk.CTkFrame(self.main, height=58, corner_radius=10, fg_color=PANEL_2, border_width=1, border_color=BORDER)
+        bar.pack(fill="x", padx=10, pady=(10, 0))
+        bar.pack_propagate(False)
+        left = ctk.CTkFrame(bar, fg_color="transparent")
+        left.pack(side="left", fill="both", expand=True, padx=14)
+        self.primary_title = ctk.CTkLabel(left, text="READY TO CLEAN", font=self.f_h2, text_color=TEXT)
+        self.primary_title.pack(anchor="w", pady=(9, 0))
+        self.primary_hint = ctk.CTkLabel(left, text="Load a workbook, then run the offline cleaner.", font=self.f_tiny, text_color=MUTED)
+        self.primary_hint.pack(anchor="w")
+        right = ctk.CTkFrame(bar, fg_color="transparent")
+        right.pack(side="right", padx=10, pady=10)
+        self.run_btn_top = ctk.CTkButton(right, text="RUN DEEP CLEAN", width=190, height=38, corner_radius=9, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=ctk.CTkFont(size=12, weight="bold"), command=self._run_clean)
+        self.run_btn_top.pack(side="right", padx=(8, 0))
+        self.export_btn_top = ctk.CTkButton(right, text="EXPORT", width=96, height=38, corner_radius=9, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, font=self.f_small, command=self._export, state="disabled")
+        self.export_btn_top.pack(side="right")
 
     def _build_tabs(self):
         self.tabs = ctk.CTkTabview(self.main, corner_radius=10, fg_color=PANEL, segmented_button_fg_color=PANEL_2, segmented_button_selected_color=ACCENT, segmented_button_selected_hover_color=ACCENT_2, segmented_button_unselected_color=PANEL_2, text_color=TEXT, command=self._on_tab)
@@ -266,6 +420,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._build_charts_tab()
         self._build_upgrade_tab()
         self.tabs.set("Diff Grid")
+        self._refresh_ai_columns()
 
     def _build_diff_tab(self):
         wrap = ctk.CTkFrame(self.tab_diff, fg_color="transparent")
@@ -440,6 +595,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                             pass
                 elif kind == "ai_test":
                     self._ai_done(("test", payload))
+                elif kind == "ai_setup_test":
+                    self._ai_setup_test_done(payload)
                 elif kind == "ai_briefing":
                     self._ai_done(("briefing", payload))
                 elif kind == "ai_mapping":
@@ -452,10 +609,13 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                     self._ai_done(("scratch", payload))
                 elif kind == "ai_bugs":
                     self._ai_done(("bugs", payload))
+                elif kind == "ai_chat":
+                    self._chat_done(payload)
+                elif kind == "ai_chat_fail":
+                    self._chat_fail(payload)
                 elif kind == "ai_fail":
                     self._set_busy(False)
-                    self.ai_status.configure(text=str(payload)[:220], text_color=RED, wraplength=420)
-                    self.ai_test.configure(state="normal")
+                    self._ai_report(str(payload))
                 elif kind == "error":
                     self._set_busy(False)
                     self.progress_label.configure(text="Something went wrong. See the dialog.")
@@ -467,8 +627,36 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
     def _set_busy(self, busy: bool, message: str = ""):
         self._busy = busy
         self.run_btn.configure(state="disabled" if busy else "normal", text="WORKING..." if busy else "RUN DEEP CLEAN")
+        self.run_btn_top.configure(state="disabled" if busy else "normal", text="WORKING..." if busy else "RUN DEEP CLEAN")
         if busy:
             self.status_left.configure(text=message or "Working...")
+
+    def _ai_report(self, message: str, color: str = RED):
+        """AI feedback that never crashes if the question is closed."""
+        try:
+            self.ai_status.configure(text=str(message)[:220], text_color=color, wraplength=420)
+        except Exception:
+            pass
+        try:
+            self._ai_set_test_button("normal")
+        except Exception:
+            pass
+
+    def _ai_set_test_button(self, state: str, text: str | None = None):
+        try:
+            self.ai_test.configure(state=state)
+            if text:
+                self.ai_test.configure(text=text)
+        except Exception:
+            pass
+
+    def _set_export_enabled(self, enabled: bool):
+        state = "normal" if enabled else "disabled"
+        for button in (self.export_btn, self.export_btn_top):
+            try:
+                button.configure(state=state)
+            except Exception:
+                pass
 
     def _reset_results_ui(self):
         self.card_before.metric.configure(text="--")
@@ -483,7 +671,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.insight_grade.configure(text="")
         for tree in (self.diff_tree, self.formula_tree):
             tree.delete(*tree.get_children())
-        self.export_btn.configure(state="disabled")
+        self._set_export_enabled(False)
         self.apply_all_btn.configure(state="disabled")
         for btn in self.upgrade_buttons.values():
             btn.configure(state="disabled")
@@ -496,6 +684,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.progress_label.configure(text=f"Done in {clean_report.elapsed:.1f}s. Export when ready.")
         self._set_busy(False)
         self.status_left.configure(text=f"Clean complete  |  {analysis.rows:,} rows  |  health {analysis.health_before:.1f}% -> {analysis.health_after:.1f}%")
+        self.primary_title.configure(text="CLEAN COMPLETE")
+        self.primary_hint.configure(text=f"{analysis.changed_cells:,} cells fixed  |  health {analysis.health_before:.1f}% -> {analysis.health_after:.1f}%  |  export when ready.")
         self.card_before.metric.configure(text=f"{analysis.health_before:.1f}%")
         self.card_after.metric.configure(text=f"{analysis.health_after:.1f}%")
         self.card_rows.metric.configure(text=f"{analysis.rows:,}")
@@ -507,7 +697,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             self.outcome_menu.set(names[0])
             self.outcome_menu.configure(state="normal")
             self.current_outcome = clean_report.outcomes[0]
-        self.export_btn.configure(state="normal")
+        self._set_export_enabled(True)
         for btn in self.upgrade_buttons.values():
             btn.configure(state="normal")
         self.apply_all_btn.configure(state="normal")
@@ -680,6 +870,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.drop_sub.configure(text=str(path.parent)[:44])
         self.status_left.configure(text=f"Loaded {path.name}  |  {len(names)} sheet(s)  |  offline")
         self.progress_label.configure(text="Workbook ready. Choose options, then run Deep Clean.")
+        self.primary_title.configure(text="WORKBOOK READY")
+        self.primary_hint.configure(text=f"{path.name}  |  choose sheets and intensity, then run.")
         self._reset_results_ui()
         self._set_busy(False)
 
@@ -764,6 +956,10 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
 
     def _refresh_ai_pill(self):
         ready = bool(self.ai.config.enabled) and (bool(self.ai.config.api_key_protected) or self.ai.config.provider == "Custom / OpenAI-compatible")
+        try:
+            self._refresh_chat_status()
+        except Exception:
+            pass
         self.ai_pill.configure(text="AI: READY" if ready else "AI: OFF", fg_color=ACCENT_DARK if ready else PANEL_3, text_color=TEXT if ready else MUTED)
 
     def _open_ai_dialog(self):
@@ -773,57 +969,166 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             return
         win = ctk.CTkToplevel(self)
         self.ai_win = win
-        win.title("Optional BYOK AI")
-        win.geometry("620x800")
+        win.title("Connect AI")
+        win.geometry("620x620")
+        win.minsize(560, 560)
         win.configure(fg_color=PANEL)
         win.transient(self)
         win.grab_set()
-        win.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(win, text="OPTIONAL AI PLUGIN", font=self.f_h1, text_color=TEXT).pack(anchor="w", padx=22, pady=(18, 2))
-        ctk.CTkLabel(win, text="Off by default. All core engines run offline. A key is needed only for the semantic, briefing, clean-up plan, worksheet builder, bug review, or formula actions.", font=self.f_small, text_color=MUTED, wraplength=576, justify="left").pack(anchor="w", padx=22, pady=(0, 12))
-        self.ai_enabled = ctk.BooleanVar(value=bool(self.ai.config.enabled))
-        ctk.CTkSwitch(win, text="Enable optional AI features", variable=self.ai_enabled, font=self.f_body, progress_color=ACCENT, button_color=TEXT, text_color=TEXT).pack(anchor="w", padx=22, pady=(0, 10))
-        ctk.CTkLabel(win, text="Provider", font=self.f_small, text_color=MUTED).pack(anchor="w", padx=22)
-        self.ai_provider = ctk.CTkOptionMenu(win, values=list(PROVIDERS.keys()), font=self.f_body, height=34, fg_color=PANEL_2, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT, command=self._ai_provider_changed)
-        self.ai_provider.pack(fill="x", padx=22, pady=(3, 8))
-        self.ai_provider.set(self.ai.config.provider)
-        ctk.CTkLabel(win, text="Base URL", font=self.f_small, text_color=MUTED).pack(anchor="w", padx=22)
-        self.ai_base = ctk.CTkEntry(win, height=34, font=self.f_body, fg_color=PANEL_2, border_color=BORDER)
-        self.ai_base.pack(fill="x", padx=22, pady=(3, 8))
-        ctk.CTkLabel(win, text="Model", font=self.f_small, text_color=MUTED).pack(anchor="w", padx=22)
-        self.ai_model = ctk.CTkEntry(win, height=34, font=self.f_body, fg_color=PANEL_2, border_color=BORDER)
-        self.ai_model.pack(fill="x", padx=22, pady=(3, 8))
-        ctk.CTkLabel(win, text="API Key  (stored with Windows DPAPI; never logged)", font=self.f_small, text_color=MUTED).pack(anchor="w", padx=22)
-        self.ai_key = ctk.CTkEntry(win, height=34, font=self.f_body, fg_color=PANEL_2, border_color=BORDER, show="*", placeholder_text="Leave blank to keep the saved key")
-        self.ai_key.pack(fill="x", padx=22, pady=(3, 8))
+        head = ctk.CTkFrame(win, fg_color="transparent")
+        head.pack(fill="x", padx=22, pady=(18, 2))
+        ctk.CTkLabel(head, text="CONNECT YOUR AI", font=self.f_h1, text_color=TEXT).pack(side="left")
+        self.ai_setup_chip = ctk.CTkLabel(head, text="OPTIONAL", font=self.f_tiny, text_color=BG, fg_color=ACCENT, corner_radius=10, width=86, height=24)
+        self.ai_setup_chip.pack(side="right")
+        ctk.CTkLabel(win, text="Paste one key. Base URL and model fill in automatically. Keys are encrypted with Windows DPAPI and never logged.", font=self.f_small, text_color=MUTED, wraplength=560, justify="left").pack(anchor="w", padx=22, pady=(0, 10))
+        ctk.CTkLabel(win, text="1  CHOOSE A PROVIDER", font=self.f_tiny, text_color=ACCENT).pack(anchor="w", padx=22, pady=(0, 4))
+        grid = ctk.CTkFrame(win, fg_color="transparent")
+        grid.pack(fill="x", padx=18)
+        for col in range(2):
+            grid.grid_columnconfigure(col, weight=1)
+        providers = [("Gemini", "Gemini"), ("Groq", "Groq"), ("OpenRouter", "OpenRouter"), ("OpenAI", "OpenAI"), ("Local / Custom", "Custom / OpenAI-compatible")]
+        self.ai_provider = ctk.StringVar(value=self.ai.config.provider)
+        self.ai_provider_labels = {label: actual for label, actual in providers}
+        self.ai_provider_cards = {}
+        for idx, (label, actual) in enumerate(providers):
+            card = ctk.CTkButton(grid, text=label, height=40, font=self.f_small, fg_color=PANEL_2, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, command=lambda value=actual: self._ai_pick_provider(value))
+            card.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=4, pady=4)
+            self.ai_provider_cards[actual] = card
+        ctk.CTkLabel(win, text="2  PASTE API KEY", font=self.f_tiny, text_color=ACCENT).pack(anchor="w", padx=22, pady=(8, 2))
+        self.ai_key = ctk.CTkEntry(win, height=38, font=self.f_body, fg_color=PANEL_2, border_color=BORDER, show="*", placeholder_text=("Saved key on this PC - paste to replace" if self.ai.config.api_key_protected else "Paste your provider API key"))
+        self.ai_key.pack(fill="x", padx=22)
+        ctk.CTkLabel(win, text="Power users can override the endpoint or model below. Most people never need to.", font=self.f_tiny, text_color=MUTED, wraplength=560, justify="left").pack(anchor="w", padx=22, pady=(4, 0))
+        self.ai_advanced_btn = ctk.CTkButton(win, text="Advanced settings  v", height=28, width=150, font=self.f_tiny, fg_color="transparent", hover_color=PANEL_2, text_color=ACCENT, command=self._ai_toggle_advanced)
+        self.ai_advanced_btn.pack(anchor="w", padx=18)
+        self.ai_advanced = ctk.CTkFrame(win, fg_color="transparent")
+        adv_left = ctk.CTkFrame(self.ai_advanced, fg_color="transparent")
+        adv_left.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkLabel(adv_left, text="Base URL", font=self.f_tiny, text_color=MUTED).pack(anchor="w")
+        self.ai_base = ctk.CTkEntry(adv_left, height=32, font=self.f_small, fg_color=PANEL_2, border_color=BORDER)
+        self.ai_base.pack(fill="x")
+        adv_right = ctk.CTkFrame(self.ai_advanced, fg_color="transparent")
+        adv_right.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkLabel(adv_right, text="Model", font=self.f_tiny, text_color=MUTED).pack(anchor="w")
+        self.ai_model = ctk.CTkEntry(adv_right, height=32, font=self.f_small, fg_color=PANEL_2, border_color=BORDER)
+        self.ai_model.pack(fill="x")
         self.ai_base.insert(0, self.ai.config.effective_base_url())
         self.ai_model.insert(0, self.ai.config.effective_model())
-        self.ai_status = ctk.CTkLabel(win, text="Offline core active. AI is optional.", font=self.f_small, text_color=MUTED, wraplength=576, justify="left")
-        self.ai_status.pack(anchor="w", padx=22, pady=(0, 6))
+        self.ai_enabled = ctk.BooleanVar(value=True)
+        self.ai_setup_status = ctk.CTkLabel(win, text="Ready. Paste a key and press Save & Test.", font=self.f_small, text_color=MUTED, wraplength=560, justify="left")
+        self.ai_setup_status.pack(fill="x", padx=22, pady=(10, 4))
         row = ctk.CTkFrame(win, fg_color="transparent")
-        row.pack(fill="x", padx=22, pady=(0, 10))
-        ctk.CTkButton(row, text="Save & Enable", height=34, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=self.f_small, command=self._ai_save).pack(side="left")
-        self.ai_test = ctk.CTkButton(row, text="Test Connection", height=34, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, font=self.f_small, command=self._ai_test)
-        self.ai_test.pack(side="left", padx=8)
-        ctk.CTkButton(row, text="Close", height=34, fg_color=PANEL_3, hover_color=BORDER, text_color=MUTED, font=self.f_small, command=win.destroy).pack(side="right")
-        ctk.CTkLabel(win, text="OPTIONAL ACTIONS", font=self.f_tiny, text_color=ACCENT).pack(anchor="w", padx=22, pady=(8, 4))
-        acts = ctk.CTkFrame(win, fg_color=PANEL_2, corner_radius=8, border_width=1, border_color=BORDER)
-        acts.pack(fill="x", padx=22)
-        ctk.CTkButton(acts, text="Generate Executive Briefing", height=32, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, font=self.f_small, command=self._ai_briefing).pack(side="left", padx=10, pady=10)
-        self.ai_column_menu = ctk.CTkOptionMenu(acts, values=["No category column"], height=32, width=180, font=self.f_small, dropdown_font=self.f_small, fg_color=PANEL_3, button_color=PANEL_3, button_hover_color=BORDER, text_color=TEXT)
-        self.ai_column_menu.pack(side="left", padx=6, pady=10)
-        ctk.CTkButton(acts, text="Standardize Category", height=32, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, font=self.f_small, command=self._ai_standardize).pack(side="left", padx=6, pady=10)
-        def action_row(button_text, command, hint):
-            frame = ctk.CTkFrame(win, fg_color="transparent")
-            frame.pack(fill="x", padx=22, pady=(8, 0))
-            ctk.CTkButton(frame, text=button_text, height=34, width=250, fg_color=PANEL_2, hover_color=BORDER, border_width=1, border_color=BORDER, text_color=TEXT, font=self.f_small, command=command).pack(side="left")
-            ctk.CTkLabel(frame, text=hint, font=self.f_tiny, text_color=MUTED, wraplength=330, justify="left").pack(side="left", padx=8)
-        action_row("AI Clean-Up Plan", self._ai_cleanup, "Proposes whitelisted fixes for this sheet; you approve before anything changes.")
-        action_row("Build New Worksheet from Prompt", self._ai_scratch, "AI drafts a brand-new sheet, then it is cleaned offline and added to the workbook.")
-        action_row("Find Bugs with AI", self._ai_bugs, "Explains the offline audit findings. Read-only; never edits cells.")
-        action_row("Generate Formula from Plain English", self._ai_formula, "Copied to the clipboard; never inserted into your file.")
-        self._refresh_ai_columns()
-        win.after(220, lambda: self.ai_base.focus())
+        row.pack(fill="x", padx=22, pady=(0, 8))
+        self.ai_test = ctk.CTkButton(row, text="SAVE & TEST", height=38, font=ctk.CTkFont(size=12, weight="bold"), fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, command=lambda: self._ai_easy_save(True))
+        self.ai_test.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(row, text="Save only", height=38, width=100, font=self.f_small, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, command=lambda: self._ai_easy_save(False)).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(row, text="Close", height=38, width=80, font=self.f_small, fg_color=PANEL_3, hover_color=BORDER, text_color=MUTED, command=win.destroy).pack(side="right", padx=(8, 0))
+        bottom = ctk.CTkFrame(win, fg_color="transparent")
+        bottom.pack(fill="x", padx=22, pady=(0, 12))
+        ctk.CTkButton(bottom, text="Remove saved key", height=26, width=130, font=self.f_tiny, fg_color="transparent", hover_color=PANEL_2, text_color=RED, command=self._ai_clear_key).pack(side="left")
+        ctk.CTkLabel(bottom, text="Stored locally, encrypted, never sent anywhere except your chosen provider.", font=self.f_tiny, text_color=MUTED, wraplength=380, justify="right").pack(side="right")
+        self._ai_pick_provider(self.ai.config.provider)
+        self.ai_base.delete(0, "end")
+        self.ai_base.insert(0, self.ai.config.effective_base_url())
+        self.ai_model.delete(0, "end")
+        self.ai_model.insert(0, self.ai.config.effective_model())
+        self._ai_connection_ok = None
+        self._refresh_ai_setup_chip()
+
+    def _ai_pick_provider(self, provider: str):
+        if provider not in PROVIDERS:
+            provider = "Gemini"
+        self.ai_provider.set(provider)
+        for name, card in getattr(self, "ai_provider_cards", {}).items():
+            card.configure(fg_color=ACCENT if name == provider else PANEL_2, text_color=BG if name == provider else TEXT, border_color=ACCENT if name == provider else BORDER)
+        self._ai_provider_changed(provider)
+        if provider != self.ai.config.provider:
+            self.ai_key.delete(0, "end")
+        self.ai_key.configure(placeholder_text=f"Paste your {provider.replace(" / OpenAI-compatible", "")} API key")
+
+    def _ai_toggle_advanced(self):
+        if self.ai_advanced.winfo_ismapped():
+            self.ai_advanced.pack_forget()
+            self.ai_advanced_btn.configure(text="Advanced settings  v")
+        else:
+            self.ai_advanced.pack(fill="x", padx=22, pady=(2, 0))
+            self.ai_advanced_btn.configure(text="Advanced settings  ^")
+
+    def _ai_easy_save(self, test: bool = True):
+        provider = self.ai_provider.get()
+        key = self.ai_key.get().strip()
+        base = self.ai_base.get().strip() or PROVIDERS.get(provider, {}).get("base_url", "")
+        model = self.ai_model.get().strip() or PROVIDERS.get(provider, {}).get("model", "")
+        if not key and not self.ai.config.api_key_protected and provider != "Custom / OpenAI-compatible":
+            self.ai_setup_status.configure(text="Paste an API key first. No key was saved.", text_color=AMBER)
+            return
+        try:
+            self.ai.configure(provider, base, model, key, enabled=True)
+            self.ai.save_config()
+        except Exception as exc:
+            self.ai_setup_status.configure(text=f"Could not save: {exc}", text_color=RED)
+            return
+        self.ai_key.delete(0, "end")
+        self.ai_key.configure(placeholder_text="Saved key on this PC - paste to replace")
+        self._ai_connection_ok = None
+        self._refresh_ai_pill()
+        self._refresh_chat_status()
+        self._refresh_ai_setup_chip()
+        if not test:
+            self.ai_setup_status.configure(text="Saved. AI is on. Open ASK AI to chat.", text_color=GREEN)
+            return
+        self.ai_setup_status.configure(text=f"Testing {model}...", text_color=MUTED)
+        self.ai_test.configure(state="disabled", text="TESTING...")
+        def work():
+            ok, message = self.ai.test_connection()
+            self._ui_queue.put(("ai_setup_test", (ok, message)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ai_setup_test_done(self, payload):
+        ok, message = payload
+        self._ai_connection_ok = bool(ok)
+        self._ai_set_test_button("normal", "SAVE & TEST")
+        try:
+            self.ai_setup_status.configure(text=str(message), text_color=GREEN if ok else RED)
+        except Exception:
+            pass
+        self._ai_report(str(message), GREEN if ok else RED)
+        self._refresh_ai_setup_chip()
+
+    def _refresh_ai_setup_chip(self):
+        ready = self._ai_config_ready() and getattr(self, "_ai_connection_ok", None) is not False
+        verified = getattr(self, "_ai_connection_ok", None) is True
+        try:
+            self.ai_setup_chip.configure(text="CONNECTED" if verified else ("UNVERIFIED" if ready else "OPTIONAL"), fg_color=GREEN if verified else (AMBER if ready else ACCENT))
+        except Exception:
+            pass
+
+    def _ai_clear_key(self):
+        self.ai.config.api_key_protected = ""
+        self.ai.config.enabled = False
+        self.ai.save_config()
+        self._ai_connection_ok = None
+        self._refresh_ai_pill()
+        self._refresh_chat_status()
+        self._refresh_ai_setup_chip()
+        self.ai_setup_status.configure(text="Saved key removed. AI is off.", text_color=MUTED)
+
+    def _run_ai_tool(self, choice: str):
+        try:
+            self.ai_tool_menu.set("AI TOOLS")
+        except Exception:
+            pass
+        if choice == "Briefing":
+            self._ai_briefing()
+        elif choice == "Semantic mapping":
+            self._ai_standardize()
+        elif choice == "Formula":
+            self._ai_formula()
+        elif choice == "AI clean-up":
+            self._ai_cleanup()
+        elif choice == "New worksheet":
+            self._ai_scratch()
+        elif choice == "Bug review":
+            self._ai_bugs()
 
     def _refresh_ai_columns(self):
         if self.analysis is None:
@@ -849,19 +1154,19 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             self.ai.configure(provider, base, model, key, enabled=bool(self.ai_enabled.get()))
             self.ai.save_config()
         except Exception as exc:
-            self.ai_status.configure(text=f"Save failed: {exc}", text_color=RED)
+            self._ai_report(f"Save failed: {exc}", RED)
             return
         self.ai_key.delete(0, "end")
         self._refresh_ai_pill()
-        self.ai_status.configure(text="Configuration saved. AI is " + ("enabled." if self.ai.config.enabled else "disabled."), text_color=GREEN)
+        self._ai_report("Configuration saved. AI is " + ("enabled." if self.ai.config.enabled else "disabled."), GREEN)
 
     def _ai_test(self):
         self._ai_save()
         if not self.ai.config.enabled:
-            self.ai_status.configure(text="Enable the plugin before testing.", text_color=AMBER)
+            self._ai_report("Enable the plugin before testing.", AMBER)
             return
-        self.ai_test.configure(state="disabled")
-        self.ai_status.configure(text="Testing connection...", text_color=MUTED)
+        self._ai_set_test_button("disabled")
+        self._ai_report("Testing connection...", MUTED)
         def work():
             ok, message = self.ai.test_connection()
             self._ui_queue.put(("ai_test", (ok, message)))
@@ -869,12 +1174,12 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
 
     def _ai_briefing(self):
         if self.analysis is None:
-            self.ai_status.configure(text="Run Deep Clean before generating a briefing.", text_color=AMBER)
+            self._ai_report("Run Deep Clean before generating a briefing.", AMBER)
             return
         if not self._ai_config_ready():
-            self.ai_status.configure(text="Save a key and enable the plugin first.", text_color=AMBER)
+            self._ai_report("Save a key and enable the plugin first.", AMBER)
             return
-        self.ai_status.configure(text="Generating briefing (network call to your provider)...", text_color=MUTED)
+        self._ai_report("Generating briefing (network call to your provider)...", MUTED)
         payload = DataAnalyzer().executive_briefing_payload(self.analysis)
         def work():
             try:
@@ -886,19 +1191,19 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
 
     def _ai_standardize(self):
         if self.current_outcome is None:
-            self.ai_status.configure(text="Run Deep Clean first.", text_color=AMBER)
+            self._ai_report("Run Deep Clean first.", AMBER)
             return
         column = self.ai_column_menu.get()
         if column not in self.current_outcome.after_df.columns:
-            self.ai_status.configure(text="Choose a category column.", text_color=AMBER)
+            self._ai_report("Choose a category column.", AMBER)
             return
         if not self._ai_config_ready():
-            self.ai_status.configure(text="Save a key and enable the plugin first.", text_color=AMBER)
+            self._ai_report("Save a key and enable the plugin first.", AMBER)
             return
         values = self.current_outcome.after_df[column].dropna().astype(str).unique().tolist()[:80]
         if not values:
             return
-        self.ai_status.configure(text=f"Sending {len(values)} unique values for semantic grouping...", text_color=MUTED)
+        self._ai_report(f"Sending {len(values)} unique values for semantic grouping...", MUTED)
         def work():
             try:
                 mapping = self.ai.semantic_category_mapping(column, values)
@@ -909,17 +1214,17 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
 
     def _ai_formula(self):
         if not self._ai_config_ready():
-            self.ai_status.configure(text="Save a key and enable the plugin first.", text_color=AMBER)
+            self._ai_report("Save a key and enable the plugin first.", AMBER)
             return
         if self.current_outcome is None:
-            self.ai_status.configure(text="Run Deep Clean first.", text_color=AMBER)
+            self._ai_report("Run Deep Clean first.", AMBER)
             return
         description = simpledialog.askstring("AI formula", "Describe the formula you need in plain English:", parent=self.ai_win)
         if not description:
             return
         headers = [str(c) for c in self.current_outcome.after_df.columns]
         sample = self.current_outcome.after_df.head(5).where(self.current_outcome.after_df.notna(), None).to_dict(orient="records")
-        self.ai_status.configure(text="Generating formula...", text_color=MUTED)
+        self._ai_report("Generating formula...", MUTED)
         def work():
             try:
                 formula = self.ai.generate_formula(description, headers, sample)
@@ -934,17 +1239,17 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
     def _ai_ready(self, need_sheet: bool = True) -> bool:
         """Shared guard: AI enabled, a usable key, and a cleaned sheet selected."""
         if not self._ai_config_ready():
-            self.ai_status.configure(text="Enable the plugin and add a key (Custom providers may use a local key).", text_color=AMBER)
+            self._ai_report("Enable the plugin and add a key (Custom providers may use a local key).", AMBER)
             return False
         if need_sheet and self.current_outcome is None:
-            self.ai_status.configure(text="Run Deep Clean first.", text_color=AMBER)
+            self._ai_report("Run Deep Clean first.", AMBER)
             return False
         return True
 
     def _run_ai(self, label: str, fn, kind: str, args: tuple = ()):
-        self.ai_status.configure(text=f"{label} (network call to your provider)...", text_color=MUTED)
+        self._ai_report(f"{label} (network call to your provider)...", MUTED)
         self._set_busy(True, label)
-        self.ai_test.configure(state="disabled")
+        self._ai_set_test_button("disabled")
         def work():
             try:
                 result = fn(*args)
@@ -1000,7 +1305,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._upgrade_note()
         self._render_diff()
         self._reanalyze()
-        self.ai_status.configure(text=f"AI cleanup applied: {changed:,} cells in {outcome.name}.", text_color=GREEN)
+        self._ai_report(f"AI cleanup applied: {changed:,} cells in {outcome.name}.", GREEN)
 
     def _adopt_ai_sheet(self, spec: dict) -> None:
         used = {o.name for o in self.clean_report.outcomes} if self.clean_report else set()
@@ -1030,7 +1335,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         options = [o.name for o in self.clean_report.outcomes]
         self.outcome_menu.configure(values=options)
         self.outcome_menu.set(cleaned.name)
-        self.export_btn.configure(state="normal")
+        self._set_export_enabled(True)
         for btn in self.upgrade_buttons.values():
             btn.configure(state="normal")
         self.apply_all_btn.configure(state="normal")
@@ -1041,7 +1346,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._reanalyze()
         self.tabs.set("Diff Grid")
         note = (spec.get("notes") or "").strip()
-        self.ai_status.configure(text=f"New sheet added and cleaned offline: {cleaned.name}", text_color=GREEN)
+        self._ai_report(f"New sheet added and cleaned offline: {cleaned.name}", GREEN)
         body = [
             f"Sheet: {cleaned.name}",
             f"Rows: {len(rows)} | Columns: {len(columns)}",
@@ -1067,7 +1372,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         if kind == "bugs":
             body.insert("1.0", str(data) if str(data).strip() else "No findings returned.")
             body.configure(state="disabled")
-            ctk.CTkButton(buttons, text="Copy Report", height=34, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=self.f_small, command=lambda: (self.clipboard_clear(), self.clipboard_append(str(data)), self.ai_status.configure(text="Bug report copied.", text_color=GREEN))).pack(side="left")
+            ctk.CTkButton(buttons, text="Copy Report", height=34, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, font=self.f_small, command=lambda: (self.clipboard_clear(), self.clipboard_append(str(data)), self._ai_report("Bug report copied.", GREEN))).pack(side="left")
             ctk.CTkButton(buttons, text="Close", height=34, fg_color=PANEL_3, hover_color=BORDER, text_color=MUTED, font=self.f_small, command=win.destroy).pack(side="right")
             return
         if kind == "cleanup":
@@ -1118,33 +1423,33 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         kind, data = payload
         self._set_busy(False)
         if kind != "test":
-            self.ai_test.configure(state="normal")
+            self._ai_set_test_button("normal")
         if kind in ("cleanup", "scratch", "bugs"):
             self._ai_review(kind, data)
             return
         if kind == "test":
             ok, message = data
-            self.ai_status.configure(text=message, text_color=GREEN if ok else RED)
-            self.ai_test.configure(state="normal")
+            self._ai_report(message, GREEN if ok else RED)
+            self._ai_set_test_button("normal")
         elif kind == "briefing":
             self.analysis.ai_briefing = data
             self._render_insights()
-            self.ai_status.configure(text="Briefing added to Charts & Insights.", text_color=GREEN)
+            self._ai_report("Briefing added to Charts & Insights.", GREEN)
         elif kind == "formula":
             self.clipboard_clear()
             self.clipboard_append(str(data))
-            self.ai_status.configure(text="Formula copied to clipboard.", text_color=GREEN)
+            self._ai_report("Formula copied to clipboard.", GREEN)
             messagebox.showinfo("AI formula", f"{data}\n\nCopied to the clipboard.")
         elif kind == "mapping":
             column, mapping = data
             if not mapping:
-                self.ai_status.configure(text="The model returned no mapping.", text_color=AMBER)
+                self._ai_report("The model returned no mapping.", AMBER)
                 return
             preview = "\n".join(f"{k}  ->  {v}" for k, v in list(mapping.items())[:18])
             if messagebox.askyesno("Apply semantic mapping?", f"Column: {column}\n\n{preview}\n\nApply {len(mapping)} mapping(s)?"):
                 changed = apply_ai_category_mapping(self.current_outcome, column, mapping)
                 self._reanalyze()
-                self.ai_status.configure(text=f"Applied {changed} semantic change(s).", text_color=GREEN)
+                self._ai_report(f"Applied {changed} semantic change(s).", GREEN)
 
     def _apply_theme(self):
         style = ttk.Style(self)

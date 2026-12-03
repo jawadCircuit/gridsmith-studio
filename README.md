@@ -2,7 +2,7 @@
 
 **Industrial-strength, 100% offline Excel cleanup for Windows.**
 
-Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, scores data health, and exports a styled multi-tab workbook. All core engines run locally. No API key, no internet connection, and no telemetry are required. An optional BYOK AI plugin adds approved clean-up plans, prompt-to-worksheet generation, a read-only bug review, semantic category grouping, executive briefings, and plain-English formula generation.
+Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, scores data health, and exports a styled multi-tab workbook. All core engines run locally. No API key, no internet connection, and no telemetry are required. An optional BYOK AI plugin adds a sidebar chat, approved clean-up plans, prompt-to-worksheet generation, a read-only bug review, semantic category grouping, executive briefings, and plain-English formula generation.
 
 ---
 
@@ -89,7 +89,7 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
    - **Aggressive** - maximum normalization and near-duplicate clustering. Review the audit before you ship the file.
 4. **Formula policy:** keep live formulas (default) or flatten to cached values. Restore hardcoded formula cells only when you explicitly opt in.
 5. **Date order:** keep **Auto (day first)** for 10/02/2026 -> 2026-02-10, or force **Month first** for US-style sources. The choice applies to ambiguous slash dates only; ISO dates and Excel serials are unaffected.
-6. **RUN DEEP CLEAN**, then review:
+6. Press **RUN DEEP CLEAN** in the always-visible action bar (the same button is repeated at the bottom of the sidebar), then review:
    - **Diff Grid** - health cards plus before/after rows with teal edits and amber outlier flags.
    - **Formula Audit** - every formula, issue, repair, and hardcoded override, with per-sheet filtering.
    - **Charts & Insights** - health delta, largest blank columns, executive readout, outlier methods.
@@ -111,21 +111,27 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
 
 The plugin is **off by default** and is not imported by the cleaning engines. To enable it:
 
-1. Click the **AI: OFF** pill in the top-right corner.
-2. Choose a provider. Base URL and model are pre-filled:
+1. Click the **AI: OFF** pill in the top-right corner, or **AI SETUP** on the **ASK AI** sidebar tab.
+2. Choose a provider card. Base URL and model are filled in for you, so most people never touch **Advanced settings**:
 
    | Provider | Default endpoint | Default model |
    | --- | --- | --- |
-   | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.0-flash` |
+   | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` |
    | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
    | OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
    | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
    | Custom | `http://localhost:11434/v1` | `llama3.2` |
 
-3. Enter the API key. It is encrypted with Windows DPAPI before being written to `config.json` next to the app. The plaintext key is never logged or transmitted anywhere except to the provider you chose.
-4. Click **Test Connection**, then **Save & Enable**.
+3. Paste one API key. It is encrypted with Windows DPAPI before being written to `config.json` next to the app. The plaintext key is never logged or transmitted anywhere except to the provider you chose.
+4. Press **SAVE & TEST**. The chip turns **CONNECTED** when the key works. The key can be removed at any time.
 
-Available AI actions:
+### Sidebar chat
+
+Open the **ASK AI** tab and type a question. The chat receives only a compact workbook context (file name, row/column counts, health delta, sheet and column names, audit counts) plus your last messages. It never uploads the workbook itself. Two one-click prompts are built in: **Summarize** and **Fix order**.
+
+### AI tools
+
+The **AI TOOLS** menu in the chat panel runs the remaining features:
 
 - **AI Clean-Up Plan** - sends a compact column profile (headers, dtypes, blanks, a few sample values) and receives a short whitelisted plan: normalize category values, fill blanks, trim invisible characters, change case, or replace values. You preview every action and nothing changes until you press Apply.
 - **Build New Worksheet from Prompt** - drafts a brand-new sheet from a plain-English brief (3-8 columns, 5-25 rows, optional `=` formulas), shows a preview, then runs the offline cleaner on the approved draft and adds it to the export.
@@ -134,7 +140,7 @@ Available AI actions:
 - **Standardize Category** - sends only the selected column values and asks for confirmation before applying the mapping.
 - **Generate Formula from Plain English** - describes what you want, returns an Excel formula, and copies it to the clipboard.
 
-Custom/local endpoints (Ollama, LM Studio, vLLM) may not need a key; the Custom provider accepts a blank key.
+Custom/local endpoints (Ollama, LM Studio, vLLM) may not need a key; the Local / Custom provider accepts a blank key. Every AI feature is optional; the cleaner, formulas, auditing, and export remain fully offline.
 
 ---
 
