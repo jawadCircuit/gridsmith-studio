@@ -1,14 +1,19 @@
 # Gridsmith Studio
 
-**Industrial-strength, 100% offline Excel cleanup for Windows.**
+**An experimental, 100% offline Excel cleanup prototype for Windows.**
 
-Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, scores data health, and exports a styled multi-tab workbook. All core engines run locally. No API key, no internet connection, and no telemetry are required. An optional BYOK AI plugin adds a sidebar chat, approved clean-up plans, prompt-to-worksheet generation, a read-only bug review, semantic category grouping, executive briefings, and plain-English formula generation.
+> [!WARNING]
+> **Status: experimental and partially working.** This is a personal prototype, not a finished or production-ready tool. Some engines work on the bundled demo and simple real spreadsheets; other paths are incomplete, unreliable, or outright broken. Expect bugs, wrong repairs, and possible crashes. Always work on a copy and keep a backup of the original file.
+
+Gridsmith Studio is an unfinished attempt to repair formulas, clean messy sheets, flag outliers, score data health, and export a new workbook. Some of that works; some of it only partially works. The core engines are designed to run locally, with no API key, internet connection, or telemetry required. An optional BYOK AI plugin adds a sidebar chat and other AI helpers, but those features are experimental too and sometimes fail or return unusable answers.
 
 ---
 
-## What it does
+## What it tries to do (and does not always get right)
 
-| Engine | Capability |
+The table below describes intended behavior, not proven features. Most of it is exercised by the bundled demo workbook. Complex real-world files are much less predictable.
+
+| Engine | Intended capability |
 | --- | --- |
 | Formula Doctor | Detects syntax typos, unclosed parentheses, mismatched quotes, broken references, off-by-one ranges, and hardcoded overrides. Wraps risky formulas in `IFERROR`, expands short aggregate ranges, restores hardcoded cells, and can flatten formulas to cached values. |
 | Deep Cleaner | Promotes headers, unmerges and fills merged bands, removes ghost rows/columns and invisible characters, repairs mojibake, normalizes dates (including Excel serials, relative dates, impossible calendar dates, and ambiguous D/M/Y), currencies/units/emails/phones/names, strips null tokens and live DDE/formula payloads, coerces spelled numbers, deduplicates exact and fuzzy matches, drops TOTAL/SUBTOTAL rows, and audits IQR / modified Z-score / negative / duplicate-ID anomalies. |
@@ -96,14 +101,23 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
    - **One-Click Upgrades** - split full names/addresses, inject a live `SUM` row, add pivot tabs.
 7. **EXPORT** writes a new `.xlsx`. Your original file is never modified.
 
-### Guarantees
+### Safeguards and limits (not guarantees)
 
+- Outliers are **intended** to be flagged rather than deleted. Duplicate removal depends on the active intensity policy and can still remove something you wanted to keep.
+- Large workbooks are attempted on worker threads with progress updates. This reduces UI freezes but does not prevent every hang or crash. The bundled stress workbook used to hang the app, and it is still only lightly tested.
+- The current code attempts hard safety caps: sheets beyond 150,000 rows, 200 columns, or 3 million cells are refused, and files that appear not to fit in available RAM are refused up front. Memory detection is best-effort, not a hard guarantee.
+- The cleaner works on an in-memory copy and the exporter writes a new `.xlsx`. The original file should not be modified, but verify that yourself before relying on it.
+- No telemetry or remote logging is intentionally included. If you enable the optional AI plugin, prompts are sent to the provider you configured.
+- There is no automated test suite and no formal correctness guarantee. Some features are only wired up far enough to work on the demo workbook.
 
-- Outliers are **flagged, never deleted**. Duplicate rows are removed only under the active intensity policy.
-- Large workbooks are loaded and cleaned on worker threads; the UI stays responsive and shows live progress.
-- Big files degrade gracefully instead of hanging or crashing: loading, cleaning and export all run on worker threads with live progress, previews render the first 500 rows, and exports cap the audit/formula tabs at 15,000 rows (every error and warning is kept, with a note saying how many informational rows were skipped).
-- Sheets beyond 150,000 rows, 200 columns or 3 million cells are stopped with a clear explanation before the heavy work starts, and a file that would not fit in available RAM is refused up front. Your original is never touched.
-- Nothing is uploaded, phoned home, or logged remotely.
+## Known limitations
+
+- Header detection is heuristic. Multi-row corporate headers, merged title banners, and irregular layouts can be detected incorrectly or only partially.
+- Formula repair is best-effort. It can change calculation meaning, and cached-value flattening can lose live formulas.
+- Some engines and AI tools are incomplete or unreliable on real files, despite working on the demo workbook.
+- AI features depend on external providers. Models get retired, endpoints change, and responses can be empty, malformed, or unhelpful.
+- The app is Windows-only and tied to the pinned Python 3.12 stack in this repository.
+- It is not production-ready, not audited, and has no support or warranty.
 
 ---
 
@@ -127,17 +141,17 @@ The plugin is **off by default** and is not imported by the cleaning engines. To
 
 ### Sidebar chat
 
-Open the **ASK AI** tab and type a question. The assistant is workbook-aware from the moment a file loads. A context card above the chat shows exactly what it can see:
+Open the **ASK AI** tab and type a question. The assistant is intended to be workbook-aware whenever context is available, though the AI output itself is still experimental. A context card above the chat shows the text it will receive:
 
 - Before a clean it receives file name, size, every sheet with row/column counts, and a few raw preview rows, so it recognises headers and layout immediately.
 - After a clean it also receives the health delta, changed-cell count, priority issues, per-sheet headers, sample rows, structural notes, recent cell fixes, the formula audit, and the **Column Risk Radar**.
 - **VIEW** opens the exact text that will be sent. **COPY CONTEXT** puts it on the clipboard.
 
-The context is capped at 14,000 characters and is labelled as trusted application data, so text inside your cells cannot hijack the assistant. The workbook file itself is never uploaded. Two one-click prompts are built in: **Summarize** and **Fix order**.
+The context is capped at 14,000 characters and is labelled as trusted application data, which reduces but does not eliminate prompt-injection risk. The workbook file itself is not uploaded by Gridsmith. Two one-click prompts are built in: **Summarize** and **Fix order**.
 
 ### AI tools
 
-The **AI TOOLS** menu in the chat panel runs the remaining features:
+The **AI TOOLS** menu in the chat panel attempts the remaining features. Treat all of these as experimental:
 
 - **AI Clean-Up Plan** - sends a compact column profile (headers, dtypes, blanks, a few sample values) and receives a short whitelisted plan: normalize category values, fill blanks, trim invisible characters, change case, or replace values. You preview every action and nothing changes until you press Apply.
 - **Build New Worksheet from Prompt** - drafts a brand-new sheet from a plain-English brief (3-8 columns, 5-25 rows, optional `=` formulas), shows a preview, then runs the offline cleaner on the approved draft and adds it to the export.
@@ -205,7 +219,9 @@ Gridsmith-Studio/
 
 ---
 
-## Verification checklist
+## Basic smoke test (not a correctness test)
+
+These commands catch syntax errors and start the UI. They do not prove that any repair is correct.
 
 ```powershell
 python -m py_compile main.py formula_doctor.py deep_cleaner.py analyzer.py ai_plugin.py exporter.py sample_generator.py
@@ -213,11 +229,13 @@ python sample_generator.py
 python main.py
 ```
 
-1. Load `Nightmare_Audit_Demo.xlsx`.
+1. Load `Nightmare_Audit_Demo.xlsx` (on a copy, not on real data).
 2. Run **Balanced** with formulas preserved.
-3. Confirm all four tabs populate and the health score improves.
-4. Export and open the `.xlsx`; verify `Cleaned_Data`, `Executive_Summary`, `Formula_Audit`, and `Cleanup_Audit`.
+3. See whether the tabs populate and whether the health score moves. The score moving is not evidence that the output is correct.
+4. Export and open the `.xlsx`; check `Cleaned_Data`, `Executive_Summary`, `Formula_Audit`, and `Cleanup_Audit` by hand.
+
+This smoke test passes on the bundled demo in the current checkout. Real files are where the rough edges show up.
 
 ---
 
-Built for analysts who need clean data without shipping it to the cloud.
+Built as a personal experiment in offline Excel cleanup. Use it on copies, expect rough edges, and do not trust it with important data without checking the output yourself.
