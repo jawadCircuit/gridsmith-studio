@@ -55,6 +55,7 @@ from matplotlib.figure import Figure
 from openpyxl import Workbook, load_workbook
 
 from analyzer import DataAnalyzer
+from workbook_context import build_workbook_snapshot, context_headline, render_workbook_context
 from deep_cleaner import (
     CleanOptions,
     CleanReport,
@@ -133,6 +134,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                 self._dnd_ready = False
         self.path: Path | None = None
         self.sheet_names: list[str] = []
+        self.workbook_meta: list[dict] = []
         self.sheet_vars: dict[str, ctk.BooleanVar] = {}
         self.formula_report = None
         self.clean_report = None
@@ -281,7 +283,19 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         page = self.chat_page
         ctk.CTkLabel(page, text="ASK GRIDSMITH", font=self.f_h1, text_color=TEXT).pack(anchor="w", padx=14, pady=(4, 0))
         ctk.CTkLabel(page, text="Optional AI. Your data stays on this PC unless you send it to your own provider.", font=self.f_tiny, text_color=MUTED, wraplength=310, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
-        self.chat_log = ctk.CTkTextbox(page, height=190, font=self.f_small, fg_color=PANEL_2, text_color=TEXT, border_width=1, border_color=BORDER, wrap="word")
+        ctx_card = ctk.CTkFrame(page, fg_color=PANEL_2, corner_radius=10, border_width=1, border_color=BORDER)
+        ctx_card.pack(fill="x", padx=10, pady=(0, 6))
+        ctx_head = ctk.CTkFrame(ctx_card, fg_color="transparent")
+        ctx_head.pack(fill="x", padx=9, pady=(7, 0))
+        self.chat_ctx_dot = ctk.CTkLabel(ctx_head, text="●", font=self.f_tiny, text_color=AMBER, width=12)
+        self.chat_ctx_dot.pack(side="left")
+        self.chat_ctx_title = ctk.CTkLabel(ctx_head, text="NO WORKBOOK ATTACHED", font=self.f_tiny, text_color=TEXT, anchor="w")
+        self.chat_ctx_title.pack(side="left", fill="x", expand=True, padx=(3, 4))
+        self.chat_ctx_btn = ctk.CTkButton(ctx_head, text="VIEW", width=50, height=22, font=self.f_tiny, fg_color=PANEL_3, hover_color=BORDER, text_color=ACCENT, border_width=1, border_color=BORDER, command=self._show_ai_context)
+        self.chat_ctx_btn.pack(side="right")
+        self.chat_ctx_detail = ctk.CTkLabel(ctx_card, text="Load an .xlsx file to give the assistant full context.", font=self.f_tiny, text_color=MUTED, anchor="w", wraplength=275, justify="left")
+        self.chat_ctx_detail.pack(fill="x", padx=10, pady=(1, 7))
+        self.chat_log = ctk.CTkTextbox(page, height=160, font=self.f_small, fg_color=PANEL_2, text_color=TEXT, border_width=1, border_color=BORDER, wrap="word")
         self.chat_log.pack(fill="x", padx=10, pady=(0, 6))
         self.chat_log.configure(state="disabled")
         quick = ctk.CTkFrame(page, fg_color="transparent")
@@ -311,6 +325,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         if mode == "ASK AI":
             self.clean_page.pack_forget()
             self.chat_page.pack(fill="both", expand=True)
+            self._refresh_ai_context_badge()
             self._refresh_chat_status()
         else:
             self.chat_page.pack_forget()
@@ -324,33 +339,86 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
 
     def _refresh_chat_status(self):
         ready = self._ai_config_ready()
-        self.ai_chat_status.configure(text=("AI connected. Ask anything about this workbook." if ready else "AI is off. Open AI SETUP, paste one key, and press Save & Test."), text_color=GREEN if ready else MUTED)
+        verified = getattr(self, "_ai_connection_ok", None) is True
+        failed = getattr(self, "_ai_connection_ok", None) is False
+        if not ready:
+            text, color = "AI is off. Open AI SETUP, paste one key, and press Save & Test.", MUTED
+        elif failed:
+            text, color = "Last connection test failed. Check AI SETUP before asking.", AMBER
+        elif verified:
+            text, color = "AI connected. Ask anything about this workbook.", GREEN
+        else:
+            text, color = "AI ready (saved key, not tested yet). Ask a question or run Save & Test.", MUTED
+        self.ai_chat_status.configure(text=text, text_color=color)
 
     def _chat_quick(self, prompt: str):
         self.chat_entry.delete("1.0", "end")
         self.chat_entry.insert("1.0", prompt)
         self._chat_send()
 
+    def _current_workbook_snapshot(self) -> dict:
+        return build_workbook_snapshot(
+            self.path,
+            self.sheet_names,
+            self._selected_sheets(),
+            self.analysis,
+            self.clean_report,
+            self.formula_report,
+            self.current_outcome,
+            self.workbook_meta,
+        )
+
+    def _refresh_ai_context_badge(self):
+        if not hasattr(self, "chat_ctx_title"):
+            return
+        try:
+            snapshot = self._current_workbook_snapshot()
+            title, detail = context_headline(snapshot)
+            attached = bool(snapshot.get("attached"))
+            self.chat_ctx_title.configure(text=title)
+            self.chat_ctx_detail.configure(text=detail)
+            self.chat_ctx_dot.configure(text_color=GREEN if attached else AMBER)
+            self.chat_ctx_btn.configure(state="normal" if attached else "disabled")
+            self._chat_context_snapshot = snapshot
+        except Exception:
+            pass
+
     def _chat_context(self) -> str:
-        parts = []
-        if self.path is not None:
-            parts.append(f"Workbook: {self.path.name}")
-        if self.analysis is not None:
-            a = self.analysis
-            parts.append(f"Rows: {a.rows:,} | Columns: {a.columns:,} | Health: {a.health_before:.1f}% -> {a.health_after:.1f}%")
-            parts.append("Sheets: " + ", ".join(s.name for s in a.sheets[:12]))
-            parts.append(f"Missing cells: {a.missing_values:,} | Duplicate rows: {a.duplicate_rows:,} | Formulas: {a.formulas:,} | Broken formulas: {a.formula_broken:,} | Outliers: {a.outliers:,}")
-        if self.current_outcome is not None:
-            o = self.current_outcome
-            parts.append(f"Active sheet: {o.name} | Rows after clean: {len(o.after_df):,} | Changes: {len(o.audits):,}")
-            if o.structural:
-                parts.append("Structural notes: " + "; ".join(str(s) for s in o.structural[:6]))
-            cols = [str(c) for c in o.after_df.columns[:18]]
-            parts.append("Columns: " + ", ".join(cols))
-        if self.formula_report is not None:
-            f = self.formula_report
-            parts.append(f"Formula audit: {f.formulas_found:,} found, {f.broken:,} broken, {f.repaired:,} repaired")
-        return "\n".join(parts)
+        return render_workbook_context(self._current_workbook_snapshot())
+
+    def _show_ai_context(self):
+        snapshot = self._current_workbook_snapshot()
+        if not snapshot.get("attached"):
+            messagebox.showinfo("AI workbook context", "Load an .xlsx workbook first. The assistant automatically receives the live workbook snapshot.")
+            return
+        if getattr(self, "_ctx_win", None) is not None and self._ctx_win.winfo_exists():
+            self._ctx_win.lift()
+            self._ctx_win.focus()
+            return
+        win = ctk.CTkToplevel(self)
+        self._ctx_win = win
+        win.title("AI Workbook Context")
+        win.geometry("780x640")
+        win.minsize(640, 480)
+        win.configure(fg_color=BG)
+        win.transient(self)
+        head = ctk.CTkFrame(win, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(16, 2))
+        ctk.CTkLabel(head, text="AI WORKBOOK CONTEXT", font=self.f_h1, text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(win, text="This is the exact trusted snapshot attached to every ASK AI request. It updates after every clean and sheet switch.", font=self.f_small, text_color=MUTED, wraplength=720, justify="left").pack(anchor="w", padx=20, pady=(0, 8))
+        box = ctk.CTkTextbox(win, font=("Consolas", 10), fg_color=PANEL_2, text_color=TEXT, border_width=1, border_color=BORDER, wrap="word")
+        box.pack(fill="both", expand=True, padx=20, pady=(0, 8))
+        box.insert("1.0", render_workbook_context(snapshot))
+        box.configure(state="disabled")
+        actions = ctk.CTkFrame(win, fg_color="transparent")
+        actions.pack(fill="x", padx=20, pady=(0, 14))
+        def copy_context():
+            self.clipboard_clear()
+            self.clipboard_append(render_workbook_context(snapshot))
+            self._ai_report("Workbook context copied to clipboard.", GREEN)
+        ctk.CTkButton(actions, text="COPY CONTEXT", width=130, height=32, font=self.f_small, fg_color=PANEL_3, hover_color=BORDER, text_color=TEXT, border_width=1, border_color=BORDER, command=copy_context).pack(side="left")
+        ctk.CTkButton(actions, text="CLOSE", width=90, height=32, font=self.f_small, fg_color=ACCENT, hover_color=ACCENT_2, text_color=BG, command=win.destroy).pack(side="right")
+        win.grab_set()
 
     def _chat_send(self):
         text = self.chat_entry.get("1.0", "end").strip()
@@ -367,6 +435,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.chat_entry.delete("1.0", "end")
         self._chat_append("You", text)
         self.chat_messages.append({"role": "user", "content": text})
+        if len(self.chat_messages) > 200:
+            del self.chat_messages[:-200]
         history = list(self.chat_messages[-12:])
         context = self._chat_context()
         def work():
@@ -382,6 +452,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.chat_send_btn.configure(state="normal", text="SEND")
         reply = str(text).strip() or "The model returned an empty reply."
         self.chat_messages.append({"role": "assistant", "content": reply})
+        if len(self.chat_messages) > 200:
+            del self.chat_messages[:-200]
         self._chat_append("Gridsmith", reply)
         self.ai_chat_status.configure(text="Connected.", text_color=GREEN)
 
@@ -672,6 +744,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         for tree in (self.diff_tree, self.formula_tree):
             tree.delete(*tree.get_children())
         self._set_export_enabled(False)
+        self._refresh_ai_context_badge()
         self.apply_all_btn.configure(state="disabled")
         for btn in self.upgrade_buttons.values():
             btn.configure(state="disabled")
@@ -685,6 +758,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._set_busy(False)
         self.status_left.configure(text=f"Clean complete  |  {analysis.rows:,} rows  |  health {analysis.health_before:.1f}% -> {analysis.health_after:.1f}%")
         self.primary_title.configure(text="CLEAN COMPLETE")
+        self._refresh_ai_context_badge()
         self.primary_hint.configure(text=f"{analysis.changed_cells:,} cells fixed  |  health {analysis.health_before:.1f}% -> {analysis.health_after:.1f}%  |  export when ready.")
         self.card_before.metric.configure(text=f"{analysis.health_before:.1f}%")
         self.card_after.metric.configure(text=f"{analysis.health_after:.1f}%")
@@ -717,6 +791,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.current_outcome = outcome
         self._render_diff()
         self._render_charts()
+
+        self._refresh_ai_context_badge()
 
     def _on_diff_mode(self, mode: str):
         self._diff_mode = mode
@@ -823,13 +899,15 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                 for ws in wb.worksheets:
                  visible = getattr(ws, "sheet_state", "visible") == "visible"
                  empty = True
+                 preview: list[list[str]] = []
                  max_row = int(getattr(ws, "max_row", 1) or 1)
                  max_col = int(getattr(ws, "max_column", 1) or 1)
                  for row in ws.iter_rows(min_row=1, max_row=min(max_row, 8), max_col=min(max_col, 40), values_only=True):
                   if any(v is not None and str(v).strip() != "" for v in row):
                    empty = False
-                   break
-                 meta.append({"name": ws.title, "visible": visible, "empty": empty})
+                   if len(preview) < 3:
+                    preview.append(["" if v is None else str(v)[:60] for v in row])
+                 meta.append({"name": ws.title, "visible": visible, "empty": empty, "rows": max_row, "cols": max_col, "preview": preview})
                 wb.close()
                 self._ui_queue.put(("loaded", (path, names, meta)))
             except Exception as exc:
@@ -839,6 +917,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
     def _workbook_loaded(self, path: Path, names: list[str], meta: list[dict] | None = None):
         self.path = path
         self.sheet_names = names
+        self.workbook_meta = list(meta or [])
         self.formula_report = None
         self.clean_report = None
         self.analysis = None
@@ -1058,9 +1137,21 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         key = self.ai_key.get().strip()
         base = self.ai_base.get().strip() or PROVIDERS.get(provider, {}).get("base_url", "")
         model = self.ai_model.get().strip() or PROVIDERS.get(provider, {}).get("model", "")
-        if not key and not self.ai.config.api_key_protected and provider != "Custom / OpenAI-compatible":
-            self.ai_setup_status.configure(text="Paste an API key first. No key was saved.", text_color=AMBER)
+        saved_provider = str(getattr(self.ai.config, "provider", "") or "")
+        switching = bool(saved_provider) and provider != saved_provider
+        if base and not base.lower().startswith(("http://", "https://")):
+            self.ai_setup_status.configure(text="Base URL must start with http:// or https://. Nothing was saved.", text_color=RED)
             return
+        if not key and provider != "Custom / OpenAI-compatible":
+            if switching and self.ai.config.api_key_protected:
+                self.ai_setup_status.configure(
+                    text=f"Paste a key for {provider}. The saved key belongs to {saved_provider}.",
+                    text_color=AMBER,
+                )
+                return
+            if not self.ai.config.api_key_protected:
+                self.ai_setup_status.configure(text="Paste an API key first. No key was saved.", text_color=AMBER)
+                return
         try:
             self.ai.configure(provider, base, model, key, enabled=True)
             self.ai.save_config()
@@ -1093,6 +1184,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             pass
         self._ai_report(str(message), GREEN if ok else RED)
         self._refresh_ai_setup_chip()
+        self._refresh_chat_status()
 
     def _refresh_ai_setup_chip(self):
         ready = self._ai_config_ready() and getattr(self, "_ai_connection_ok", None) is not False
@@ -1345,6 +1437,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._render_diff()
         self._reanalyze()
         self.tabs.set("Diff Grid")
+        self._refresh_ai_context_badge()
         note = (spec.get("notes") or "").strip()
         self._ai_report(f"New sheet added and cleaned offline: {cleaned.name}", GREEN)
         body = [
@@ -1536,6 +1629,12 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         lines += ["", "OUTLIERS BY METHOD", ""]
         for method, count in sorted(result.outliers_by_method.items(), key=lambda kv: -kv[1]):
             lines.append(f"- {method}: {count}")
+        risks = list(getattr(result, "column_risks", None) or [])
+        if risks:
+            lines += ["", "COLUMN RISK RADAR (REVIEW FIRST)", ""]
+            for risk in risks[:10]:
+                bar = "#" * max(1, min(10, int(round(risk.score / 10.0))))
+                lines.append(f"- {risk.sheet}.{risk.column} [{bar:<10}] {risk.score:.0f} | {risk.reason}")
         lines += ["", "SHEETS", ""]
         for sheet in result.sheets:
             lines.append(f"- {sheet.name}: {sheet.health_before:.1f}% -> {sheet.health_after:.1f}%  ({sheet.rows_after:,} rows)")

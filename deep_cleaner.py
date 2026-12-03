@@ -19,6 +19,8 @@ import numpy as np
 import pandas as pd
 from openpyxl.utils import get_column_letter
 
+from header_intelligence import compose_header_labels, detect_header_structure
+
 try:
     import ftfy
 except Exception:
@@ -843,7 +845,8 @@ class DeepCleaner:
         started = time.time()
         vws = self.vwb[ws.title] if self.vwb is not None and ws.title in self.vwb.sheetnames else None
         progress(4, "Detecting the true header row...")
-        header_row = detect_header_row(ws, vws)
+        header_structure = detect_header_structure(ws, vws)
+        header_row = header_structure.end_row
         bound_row, bound_col = _used_bounds(ws, vws)
         if bound_col > MAX_SHEET_COLUMNS:
             raise SheetTooLargeError(
@@ -885,7 +888,7 @@ class DeepCleaner:
                     for c in range(rng.min_col, min(rng.max_col, max_col) + 1):
                         grid[r - header_row][c - 1] = top
                 merged_fills.append((rng.min_row, rng.max_row, rng.min_col, rng.max_col, top))
-        headers = _dedupe_headers([grid[0][c - 1] if c <= max_col else "" for c in range(1, max_col + 1)])
+        headers = _dedupe_headers(compose_header_labels(ws, vws, header_structure, max_col))
         source_headers = list(headers)
         source_columns = {header: i + 1 for i, header in enumerate(headers)}
         while grid and all(_is_blank(v) for v in grid[-1]):
@@ -910,7 +913,19 @@ class DeepCleaner:
                     before_display_df.at[idx, header] = _display_formula_value(ws, vws, value, idx, pos, cache=formula_cache)
         audits: list[AuditEntry] = []
         structural: list[str] = []
-        if header_row > 1:
+        if header_structure.start_row < header_row:
+            depth = header_row - header_structure.start_row + 1
+            structural.append(f"Combined a {depth}-row corporate header band (rows {header_structure.start_row}-{header_row})")
+            for note in header_structure.notes:
+                if note not in structural:
+                    structural.append(note)
+            audits.append(AuditEntry(
+                ws.title, header_row, 1, f"A{header_row}", "Corporate header band",
+                f"Rows {header_structure.start_row}-{header_row}",
+                f"Combined {depth} header rows into hierarchical column names",
+                "Structure", "info",
+            ))
+        elif header_row > 1:
             structural.append(f"Promoted row {header_row} to header; removed {header_row - 1} title/padding row(s)")
             audits.append(AuditEntry(ws.title, header_row, 1, f"A{header_row}", "Banner/padding", "Header row", "Header promotion", "Structure", "info"))
         if merged_ranges:
@@ -999,6 +1014,10 @@ class DeepCleaner:
             elapsed=time.time() - started,
         )
         outcome.stats = {
+            "header_row": header_row,
+            "header_start_row": header_structure.start_row,
+            "header_depth": header_structure.depth,
+            "header_notes": list(header_structure.notes),
             "rows_before": len(before_df),
             "rows_after": len(after_df),
             "cols_before": len(before_df.columns),

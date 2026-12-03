@@ -117,7 +117,7 @@ The plugin is **off by default** and is not imported by the cleaning engines. To
    | Provider | Default endpoint | Default model |
    | --- | --- | --- |
    | Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` |
-   | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
+   | Groq | `https://api.groq.com/openai/v1` | `qwen/qwen3.8-27b` |
    | OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
    | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
    | Custom | `http://localhost:11434/v1` | `llama3.2` |
@@ -127,7 +127,13 @@ The plugin is **off by default** and is not imported by the cleaning engines. To
 
 ### Sidebar chat
 
-Open the **ASK AI** tab and type a question. The chat receives only a compact workbook context (file name, row/column counts, health delta, sheet and column names, audit counts) plus your last messages. It never uploads the workbook itself. Two one-click prompts are built in: **Summarize** and **Fix order**.
+Open the **ASK AI** tab and type a question. The assistant is workbook-aware from the moment a file loads. A context card above the chat shows exactly what it can see:
+
+- Before a clean it receives file name, size, every sheet with row/column counts, and a few raw preview rows, so it recognises headers and layout immediately.
+- After a clean it also receives the health delta, changed-cell count, priority issues, per-sheet headers, sample rows, structural notes, recent cell fixes, the formula audit, and the **Column Risk Radar**.
+- **VIEW** opens the exact text that will be sent. **COPY CONTEXT** puts it on the clipboard.
+
+The context is capped at 14,000 characters and is labelled as trusted application data, so text inside your cells cannot hijack the assistant. The workbook file itself is never uploaded. Two one-click prompts are built in: **Summarize** and **Fix order**.
 
 ### AI tools
 

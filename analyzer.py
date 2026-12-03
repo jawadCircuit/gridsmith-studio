@@ -41,6 +41,17 @@ class CategoryProfile:
 
 
 @dataclass
+class ColumnRisk:
+    sheet: str
+    column: str
+    score: float
+    missing: int
+    outliers: int
+    unique: int
+    reason: str
+
+
+@dataclass
 class SheetAnalysis:
     name: str
     health_before: float
@@ -85,6 +96,7 @@ class AnalysisResult:
     category_profiles: list[CategoryProfile] = field(default_factory=list)
     outliers_by_method: dict[str, int] = field(default_factory=dict)
     missing_by_column: dict[str, int] = field(default_factory=dict)
+    column_risks: list[ColumnRisk] = field(default_factory=list)
     top_issues: list[str] = field(default_factory=list)
     narrative: str = ""
     ai_briefing: str = ""
@@ -227,6 +239,7 @@ class DataAnalyzer:
         total_missing = total_dupes = total_changed = total_outliers = 0
         numeric_profiles: list[NumericProfile] = []
         category_profiles: list[CategoryProfile] = []
+        column_risks: list[ColumnRisk] = []
         outliers_by_method: Counter = Counter()
         missing_by_column: Counter = Counter()
         for outcome in report.outcomes:
@@ -249,6 +262,38 @@ class DataAnalyzer:
                 missing += int(frame[col].apply(lambda v: isinstance(v, str) and v.strip() == "").sum())
                 if blanks:
                     missing_by_column[str(col)] += blanks
+            outlier_counts: Counter = Counter(str(o.column_name) for o in outcome.outliers)
+            for col in frame.columns:
+                series = frame[col]
+                if not len(series):
+                    continue
+                raw_series = outcome.after_df[col] if col in outcome.after_df.columns else series
+                formula_cells = int(raw_series.dropna().astype(str).str.startswith("=").sum())
+                raw_blank = int(raw_series.isna().sum()) + int(raw_series.apply(lambda v: isinstance(v, str) and v.strip() == "").sum())
+                missing_col = max(0, raw_blank - formula_cells)
+                outlier_col = int(outlier_counts.get(str(col), 0))
+                nonblank = raw_series.dropna()
+                nonblank = nonblank[~nonblank.astype(str).str.startswith("=")]
+                unique = int(nonblank.astype(str).nunique())
+                blank_ratio = missing_col / max(1, len(raw_series) - formula_cells)
+                outlier_ratio = outlier_col / max(1, len(series))
+                score = 55.0 * blank_ratio + 35.0 * outlier_ratio
+                reasons: list[str] = []
+                if missing_col:
+                    reasons.append(f"{blank_ratio * 100:.0f}% blank")
+                if outlier_col:
+                    reasons.append(f"{outlier_col} outlier(s)")
+                if len(nonblank) and unique == 1:
+                    score += 12.0
+                    reasons.append("single repeated value")
+                score = round(min(100.0, score), 1)
+                if score < 3.0:
+                    continue
+                column_risks.append(ColumnRisk(
+                    sheet=str(outcome.name), column=str(col), score=score,
+                    missing=missing_col, outliers=outlier_col, unique=unique,
+                    reason=", ".join(reasons) or "mixed quality signals",
+                ))
             dupes = duplicate_count(frame)
             sheet_numeric: list[NumericProfile] = []
             sheet_category: list[CategoryProfile] = []
@@ -312,6 +357,7 @@ class DataAnalyzer:
         result.category_profiles = category_profiles
         result.outliers_by_method = dict(outliers_by_method)
         result.missing_by_column = dict(missing_by_column)
+        result.column_risks = sorted(column_risks, key=lambda risk: -risk.score)[:20]
         if result.sheets:
             result.health_before = round(float(np.mean([s.health_before for s in result.sheets])), 1)
             result.health_after = round(float(np.mean([s.health_after for s in result.sheets])), 1)
@@ -334,8 +380,15 @@ class DataAnalyzer:
             issues.append(f"{result.formula_broken:,} formula issue(s) were left for manual review")
         if result.hardcoded:
             issues.append(f"{result.hardcoded:,} hardcoded cell(s) found inside formula columns")
+        if result.column_risks:
+            risk = result.column_risks[0]
+            issues.append(f"Highest-risk column: {risk.sheet}.{risk.column} ({risk.reason})")
+        seen_notes: set[str] = set()
         for outcome in report.outcomes:
-            issues.extend(outcome.structural[:2])
+            for note in outcome.structural[:2]:
+                if str(note) not in seen_notes:
+                    seen_notes.add(str(note))
+                    issues.append(str(note))
         if not issues:
             issues.append("No material data-quality issues detected")
         return issues[:8]

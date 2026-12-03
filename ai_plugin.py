@@ -19,7 +19,7 @@ PROVIDERS = {
     },
     "Groq": {
         "base_url": "https://api.groq.com/openai/v1",
-        "model": "llama-3.3-70b-versatile",
+        "model": "qwen/qwen3.8-27b",
     },
     "OpenRouter": {
         "base_url": "https://openrouter.ai/api/v1",
@@ -67,6 +67,24 @@ class AIConfig:
         if self.base_url.strip():
             return self.base_url.strip()
         return PROVIDERS.get(self.provider, {}).get("base_url", "")
+
+    def __post_init__(self) -> None:
+        try:
+            self.timeout_seconds = max(5, min(300, int(self.timeout_seconds)))
+        except Exception:
+            self.timeout_seconds = 60
+        try:
+            self.max_tokens = max(64, min(8192, int(self.max_tokens)))
+        except Exception:
+            self.max_tokens = 2048
+        try:
+            self.temperature = max(0.0, min(2.0, float(self.temperature)))
+        except Exception:
+            self.temperature = 0.2
+        if self.provider == "Groq" and self.model.strip() in (
+            "llama-3.3-70b-versatile", "llama3-70b-8192", "llama-3.1-70b-versatile",
+        ):
+            self.model = "qwen/qwen3.8-27b"
 
     def effective_model(self) -> str:
         if self.model.strip():
@@ -156,12 +174,15 @@ class AIPlugin:
         return _unprotect(self.config.api_key_protected)
 
     def configure(self, provider: str, base_url: str, model: str, api_key: str, enabled: bool = True) -> None:
+        provider_changed = provider != self.config.provider
         self.config.provider = provider
         self.config.base_url = base_url.strip()
         self.config.model = model.strip()
         self.config.enabled = enabled
         if api_key:
             self.set_api_key(api_key)
+        elif provider_changed:
+            self.config.api_key_protected = ""
         self.save_config()
 
     def _client(self):
@@ -175,6 +196,8 @@ class AIPlugin:
         base = self.config.effective_base_url()
         if not base:
             raise AIPluginError("A Base URL is required for this provider.")
+        if not base.lower().startswith(("http://", "https://")):
+            raise AIPluginError("The Base URL must start with http:// or https://.")
         kwargs: dict[str, Any] = {"api_key": key or "local", "timeout": self.config.timeout_seconds, "max_retries": 1}
         kwargs["base_url"] = base
         return OpenAI(**kwargs)
@@ -191,29 +214,35 @@ class AIPlugin:
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        try:
-            response = client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            # Many OpenAI-compatible providers reject optional knobs. Retry once
-            # with the rejected knob removed instead of failing the whole feature.
-            message = str(exc).lower()
-            retry = False
-            if "max_completion_tokens" in message:
-                kwargs.pop("max_completion_tokens", None)
-                kwargs["max_tokens"] = self.config.max_tokens
-                retry = True
-            if "response_format" in message or ("json" in message and json_mode):
-                if kwargs.pop("response_format", None) is not None:
-                    retry = True
-            if "temperature" in message and "unsupported" in message:
-                kwargs.pop("temperature", None)
-                retry = True
-            if not retry:
-                raise AIPluginError(self._friendly_error(exc)) from exc
+        last_exc: Exception | None = None
+        for _attempt in range(4):
             try:
                 response = client.chat.completions.create(**kwargs)
-            except Exception as retry_exc:
-                raise AIPluginError(self._friendly_error(retry_exc)) from retry_exc
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                message = str(exc).lower()
+                removed = False
+                # Many OpenAI-compatible providers reject optional knobs. Remove
+                # one rejected knob per retry instead of failing the whole feature.
+                if "max_completion_tokens" in message and "max_completion_tokens" in kwargs:
+                    kwargs.pop("max_completion_tokens", None)
+                    kwargs["max_tokens"] = self.config.max_tokens
+                    removed = True
+                elif ("response_format" in message or ("json" in message and json_mode)) and "response_format" in kwargs:
+                    kwargs.pop("response_format", None)
+                    removed = True
+                elif "temperature" in message and any(word in message for word in ("unsupported", "not support", "does not support", "unknown", "invalid")) and "temperature" in kwargs:
+                    kwargs.pop("temperature", None)
+                    removed = True
+                elif "max_tokens" in message and "max_tokens" in kwargs:
+                    kwargs.pop("max_tokens", None)
+                    removed = True
+                if not removed:
+                    raise AIPluginError(self._friendly_error(exc)) from exc
+        if last_exc is not None:
+            raise AIPluginError(self._friendly_error(last_exc)) from last_exc
         if not response.choices:
             raise AIPluginError("The AI provider returned an empty response.")
         return (response.choices[0].message.content or "").strip()
@@ -248,13 +277,17 @@ class AIPlugin:
             data = json.loads(cleaned)
             return data if isinstance(data, dict) else {}
         except Exception:
-            match = re.search(r"\{.*\}", cleaned, re.S)
-            if match:
-                try:
-                    data = json.loads(match.group(0))
-                    return data if isinstance(data, dict) else {}
-                except Exception:
-                    return {}
+            pass
+        decoder = json.JSONDecoder()
+        for index, char in enumerate(cleaned):
+            if char != "{":
+                continue
+            try:
+                data, _end = decoder.raw_decode(cleaned[index:])
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return data
         return {}
 
     def semantic_category_mapping(self, column: str, values: list[str]) -> dict[str, str]:
