@@ -779,7 +779,7 @@ def _cell_display(ws, vws, row: int, col: int, flatten: bool = False):
     return raw
 
 
-def _display_formula_value(ws, vws, formula, row: int, col: int):
+def _display_formula_value(ws, vws, formula, row: int, col: int, cache: Optional[dict[str, Any]] = None):
     if not (isinstance(formula, str) and formula.startswith("=")):
         return formula
     if vws is not None:
@@ -787,7 +787,10 @@ def _display_formula_value(ws, vws, formula, row: int, col: int):
         if cached is not None:
             return cached
     try:
-        return MiniFormulaEvaluator(ws, ws.parent, vws.parent if vws is not None else None).evaluate(formula)
+        result = MiniFormulaEvaluator(ws, ws.parent, vws.parent if vws is not None else None, cache=cache).evaluate(formula)
+        if cache is not None:
+            cache[f"{ws.title}!{row}{col}"] = result
+        return result
     except Exception:
         return formula
 
@@ -897,13 +900,14 @@ class DeepCleaner:
         row_numbers = list(range(header_row + 1, header_row + 1 + len(data_rows)))
         before_df = pd.DataFrame(data_rows, index=row_numbers, columns=headers[:max_col])
         before_display_df = before_df.copy()
+        formula_cache: dict[str, Any] = {}
         for pos, header in enumerate(headers[:max_col], start=1):
             if header not in before_display_df.columns:
                 continue
             for idx in before_df.index:
                 value = before_df.at[idx, header]
                 if isinstance(value, str) and value.startswith("="):
-                    before_display_df.at[idx, header] = _display_formula_value(ws, vws, value, idx, pos)
+                    before_display_df.at[idx, header] = _display_formula_value(ws, vws, value, idx, pos, cache=formula_cache)
         audits: list[AuditEntry] = []
         structural: list[str] = []
         if header_row > 1:

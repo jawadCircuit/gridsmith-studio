@@ -657,17 +657,21 @@ class MiniFormulaEvaluator:
     never uses Python eval and never touches the network.
     """
 
-    def __init__(self, sheet, workbook, values_workbook=None):
+    def __init__(self, sheet, workbook, values_workbook=None, stack: Optional[set[str]] = None, cache: Optional[dict[str, Any]] = None):
         self.sheet = sheet
         self.wb = workbook
         self.values_wb = values_workbook
         self.tokens: list[tuple[str, str]] = []
         self.pos = 0
-        self._stack: set[str] = set()
+        self._stack: set[str] = stack if stack is not None else set()
+        self._cache: dict[str, Any] = cache if cache is not None else {}
+        # Shared with nested evaluators so self-referential totals cannot recurse forever.
 
     def evaluate(self, formula: str) -> Any:
         if not isinstance(formula, str) or not formula.startswith("="):
             return formula
+        if len(self._stack) > 250:
+            raise FormulaEvaluationError("Formula chain too deep")
         self.tokens = self._tokenize(formula[1:])
         self.pos = 0
         if not self.tokens:
@@ -823,6 +827,8 @@ class MiniFormulaEvaluator:
         ws = self.wb[sheet] if sheet else self.sheet
         vws = self.values_wb[sheet] if sheet and self.values_wb is not None and sheet in self.values_wb.sheetnames else self.values_wb
         key = f"{ws.title}!{address.upper()}"
+        if key in self._cache:
+            return self._cache[key]
         if key in self._stack:
             raise FormulaEvaluationError("Circular reference")
         cell = ws[address]
@@ -830,7 +836,9 @@ class MiniFormulaEvaluator:
         if isinstance(value, str) and value.startswith("="):
             self._stack.add(key)
             try:
-                return MiniFormulaEvaluator(ws, self.wb, self.values_wb).evaluate(value)
+                result = MiniFormulaEvaluator(ws, self.wb, self.values_wb, stack=self._stack, cache=self._cache).evaluate(value)
+                self._cache[key] = result
+                return result
             finally:
                 self._stack.discard(key)
         return value
@@ -861,7 +869,18 @@ class MiniFormulaEvaluator:
         cell = ws.cell(row, col)
         value = cell.value
         if isinstance(value, str) and value.startswith("="):
-            return MiniFormulaEvaluator(ws, self.wb, self.values_wb).evaluate(value)
+            key = f"{ws.title}!{cell.coordinate.upper()}"
+            if key in self._cache:
+                return self._cache[key]
+            if key in self._stack:
+                raise FormulaEvaluationError("Circular reference")
+            self._stack.add(key)
+            try:
+                result = MiniFormulaEvaluator(ws, self.wb, self.values_wb, stack=self._stack, cache=self._cache).evaluate(value)
+                self._cache[key] = result
+                return result
+            finally:
+                self._stack.discard(key)
         return value
 
     def _call(self, fn: str, args: list[Any]) -> Any:
