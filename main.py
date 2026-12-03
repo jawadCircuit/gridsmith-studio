@@ -12,6 +12,31 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+def _check_workbook_memory(path: Path) -> None:
+    """Fail early with a clear message instead of dying inside openpyxl."""
+    try:
+        import ctypes
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                (name, ctypes.c_ulonglong) for name in (
+                    "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                    "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+        status = MemoryStatus()
+        status.dwLength = ctypes.sizeof(MemoryStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return
+        available = int(status.ullAvailPhys)
+    except Exception:
+        return
+    estimated = int(path.stat().st_size) * 24 + 256 * 1024 * 1024
+    if estimated > available * 0.85:
+        raise ValueError(
+            f"{path.name} needs roughly {estimated / 1024**3:.1f} GB of free RAM to open safely, "
+            f"but only {available / 1024**3:.1f} GB is available. Close other large apps, or split "
+            f"the workbook into smaller files. No data was changed."
+        )
+
+
 _CACHE_DIR = APP_DIR / ".cache"
 try:
     (_CACHE_DIR / "matplotlib").mkdir(parents=True, exist_ok=True)
@@ -114,6 +139,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.ai = AIPlugin()
         self._busy = False
         self._diff_mode = "Cleaned"
+        self._preview_rows = 500
+        self._preview_all = False
         self._ui_queue: queue.Queue = queue.Queue()
         self._chart_canvas = None
         self._build_fonts()
@@ -400,6 +427,17 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                     self.progress_label.configure(text=str(message))
                 elif kind == "done":
                     self._results_ready(*payload)
+                elif kind == "exported":
+                    target = Path(payload)
+                    self._set_busy(False)
+                    self.progress.set(1.0)
+                    self.progress_label.configure(text="Export complete")
+                    self.status_left.configure(text=f"Exported {target.name}")
+                    if messagebox.askyesno("Export complete", f"Saved:\n{target}\n\nOpen it in Excel now?"):
+                        try:
+                            os.startfile(target)
+                        except Exception:
+                            pass
                 elif kind == "ai_test":
                     self._ai_done(("test", payload))
                 elif kind == "ai_briefing":
@@ -504,7 +542,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         df = outcome.before_df if show else outcome.display_df
         if df is None:
             df = outcome.after_df
-        max_rows = 400
+        # A preview pane never needs the whole sheet; rendering 100k+ Tk rows freezes the app.
+        max_rows = self._preview_rows
         columns = [str(c) for c in df.columns]
         tree.configure(columns=[f"c{i}" for i in range(len(columns))])
         for i, name in enumerate(columns):
@@ -512,6 +551,9 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             tree.column(f"c{i}", width=max(110, min(260, len(name) * 9 + 40)), anchor="w", stretch=False)
         changed_cells = {(int(a.row), int(a.column)) for a in outcome.audits if isinstance(a.row, int) and isinstance(a.column, int)}
         outlier_cells = {(int(o.row), int(o.column)) for o in outcome.outliers}
+        total_rows = int(df.shape[0])
+        rows = []
+        index = []
         for idx, row in df.head(max_rows).iterrows():
             values = []
             tags = set()
@@ -527,10 +569,13 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                         tags.add("changed")
             if len(tags) > 1:
                 tags = {"both"}
-            tree.insert("", "end", values=values, tags=tuple(sorted(tags)))
+            rows.append(values)
+            index.append(tuple(sorted(tags)))
+        for values, tags in zip(rows, index):
+            tree.insert("", "end", values=values, tags=tags)
         label = "Original" if show else "Cleaned"
-        extra = "" if df.shape[0] <= max_rows else f"  (showing first {max_rows} of {df.shape[0]:,})"
-        self.grid_title.configure(text=f"{outcome.name}  |  {label}  |  {df.shape[1]} cols{extra}")
+        extra = "" if total_rows <= max_rows else f" (showing first {max_rows:,} of {total_rows:,} rows)"
+        self.grid_title.configure(text=f"{outcome.name} | {label} | {df.shape[1]} cols{extra}")
 
     def _render_formula_table(self):
         self.formula_tree.delete(*self.formula_tree.get_children())
@@ -581,6 +626,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self._set_busy(True, "Opening workbook...")
         def work():
             try:
+                _check_workbook_memory(path)
                 wb = load_workbook(path, read_only=True)
                 names = list(wb.sheetnames)
                 meta = []
@@ -701,6 +747,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             self._ui_queue.put(("progress", (pct, message)))
         def work():
             try:
+                _check_workbook_memory(path)
                 wb = load_workbook(path)
                 vwb = load_workbook(path, data_only=True)
                 doctor = FormulaDoctor(wb, vwb, progress=progress)
@@ -1240,23 +1287,22 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.upgrade_note.configure(text=("Applied: " + "; ".join(sorted(set(applied)))[:160]) if applied else "No upgrades applied yet.")
 
     def _export(self):
-        if self.clean_report is None:
+        if self.clean_report is None or self._busy:
             return
         default = f"{self.path.stem}_CLEANED.xlsx" if self.path else "Gridsmith_Output.xlsx"
         path = filedialog.asksaveasfilename(title="Export clean workbook", defaultextension=".xlsx", initialfile=default, initialdir=str(self.path.parent if self.path else APP_DIR), filetypes=[("Excel workbook", "*.xlsx")])
         if not path:
             return
-        try:
-            target = WorkbookExporter().export(path, self.clean_report, self.analysis, self.formula_report)
-        except Exception as exc:
-            messagebox.showerror("Export failed", str(exc))
-            return
-        self.status_left.configure(text=f"Exported {target.name}")
-        if messagebox.askyesno("Export complete", f"Saved:\n{target}\n\nOpen it in Excel now?"):
+        self._set_busy(True, "Exporting clean workbook...")
+        def progress(pct, message):
+            self._ui_queue.put(("progress", (pct, message)))
+        def work():
             try:
-                os.startfile(target)
-            except Exception:
-                pass
+                target = WorkbookExporter().export(path, self.clean_report, self.analysis, self.formula_report, progress=progress)
+                self._ui_queue.put(("exported", str(target)))
+            except Exception as exc:
+                self._ui_queue.put(("error", f"Export failed:\n{exc}"))
+        threading.Thread(target=work, daemon=True).start()
 
 
 def main():

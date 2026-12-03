@@ -27,6 +27,17 @@ AMBER = "FFB020"
 GREEN = "35D07F"
 LIGHT_ROW = "F4F7FB"
 BORDER = "D9E1EC"
+# Workbooks above this size are exported without row striping. Striping a
+# 100k-row sheet means formatting 1.8 million individual cells, which is what
+# used to stall (and eventually kill) the export on very messy data.
+MAX_STRIPED_ROWS = 6000
+MAX_STRIPED_AUDIT_ROWS = 20000
+MAX_AUDIT_ROWS = 15000
+MAX_FORMULA_ROWS = 15000
+_COMPACT_STYLED = False
+OUTLIER_FONT = Font(color=NAVY, bold=True)
+OUTLIER_FILLS = {RED: PatternFill("solid", fgColor=RED), AMBER: PatternFill("solid", fgColor=AMBER)}
+DATA_ALIGNMENT = Alignment(vertical="center", wrap_text=True)
 
 
 def _clean_sheet_name(name: str, used: set[str]) -> str:
@@ -63,7 +74,7 @@ def _write_cell(ws, row: int, col: int, value: Any, style: Optional[str] = None)
         cell.value = str(value)[:32000]
     else:
         cell.value = value
-    cell.alignment = Alignment(vertical="center", wrap_text=True)
+    cell.alignment = DATA_ALIGNMENT
     if style == "header":
         cell.font = Font(bold=True, color=WHITE, size=10)
         cell.fill = PatternFill("solid", fgColor=NAVY)
@@ -82,6 +93,8 @@ def _style_data_sheet(ws, n_rows: int, n_cols: int, widths: list[int]) -> None:
     for idx, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = max(10, min(42, width))
     ws.row_dimensions[1].height = 30
+    if _COMPACT_STYLED or n_rows > MAX_STRIPED_ROWS:
+        return
     for r in range(2, max(2, n_rows + 1)):
         if r % 2 == 0:
             for c in range(1, n_cols + 1):
@@ -112,38 +125,39 @@ def _write_data_sheet(wb: Workbook, outcome, sheet_name: str) -> None:
     for o in outcome.outliers:
         severity = RED if o.method in ("Impossible Negative",) else AMBER
         outlier_map[(o.row, o.column)] = severity
-    source_to_export: dict[Any, int] = {}
+    rows = df.to_numpy()
     for r_offset, source_index in enumerate(df.index, start=2):
-        source_to_export[source_index] = r_offset
-    for r_offset, (source_index, row) in enumerate(df.iterrows(), start=2):
-        for c_offset, (col_name, value) in enumerate(row.items(), start=1):
+        row = rows[r_offset - 2]
+        for c_offset, value in enumerate(row, start=1):
             letter = get_column_letter(c_offset)
             if isinstance(value, str) and value.startswith("="):
                 value = _translate_formula(value, source_index, r_offset, letter)
             cell = _write_cell(ws, r_offset, c_offset, value)
-            profile = outcome.profiles.get(str(col_name))
+            profile = outcome.profiles.get(str(headers[c_offset - 1]))
             if profile is not None and profile.percent:
                 cell.number_format = "0.00%"
             elif isinstance(value, float):
                 cell.number_format = "#,##0.00"
             elif isinstance(value, int):
                 cell.number_format = "#,##0"
-            if (int(source_index) if isinstance(source_index, int) else -1, c_offset) in outlier_map:
-                cell.fill = PatternFill("solid", fgColor=outlier_map[(int(source_index) if isinstance(source_index, int) else -1, c_offset)])
-                cell.font = Font(color=NAVY, bold=True)
+            key = (int(source_index) if isinstance(source_index, int) else -1, c_offset)
+            if key in outlier_map:
+                cell.fill = OUTLIER_FILLS[outlier_map[key]]
+                cell.font = OUTLIER_FONT
     widths = []
     for col in df.columns:
         values = [str(v) for v in df[col].head(200) if v is not None]
         widths.append(max([len(str(col))] + [len(v) for v in values]) + 2)
     _style_data_sheet(ws, len(df) + 1, len(headers), widths)
-    try:
-        table_ref = f"A1:{get_column_letter(len(headers))}{len(df) + 1}"
-        table = Table(displayName=f"Clean_{re.sub(r'[^A-Za-z0-9]', '', sheet_name)[:20]}_{abs(hash(sheet_name)) % 9999}")
-        table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=False, showColumnStripes=False)
-        table.ref = table_ref
-        ws.add_table(table)
-    except Exception:
-        pass
+    if len(df) <= MAX_STRIPED_ROWS:
+        try:
+            table_ref = f"A1:{get_column_letter(len(headers))}{len(df) + 1}"
+            table = Table(displayName=f"Clean_{re.sub(r'[^A-Za-z0-9]', '', sheet_name)[:20]}_{abs(hash(sheet_name)) % 9999}")
+            table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=False, showColumnStripes=False)
+            table.ref = table_ref
+            ws.add_table(table)
+        except Exception:
+            pass
 
 
 def _add_audit_sheet(wb: Workbook, report, used: set[str]) -> None:
@@ -151,19 +165,39 @@ def _add_audit_sheet(wb: Workbook, report, used: set[str]) -> None:
     headers = ["Sheet", "Row", "Column", "Cell", "Before", "After", "Action", "Category", "Severity", "Note"]
     for c, header in enumerate(headers, start=1):
         _write_cell(ws, 1, c, header, "header")
+    entries = [audit for outcome in report.outcomes for audit in outcome.audits]
+    omitted = 0
+    if len(entries) > MAX_AUDIT_ROWS:
+        errors = [a for a in entries if a.severity == "error"]
+        warnings = [a for a in entries if a.severity == "warning"]
+        infos = [a for a in entries if a.severity not in ("error", "warning")]
+        keep = errors + warnings
+        keep = keep[:MAX_AUDIT_ROWS]
+        remaining = MAX_AUDIT_ROWS - len(keep)
+        if remaining > 0:
+            keep.extend(infos[:remaining])
+        omitted = len(entries) - len(keep)
+        entries = keep
     row_num = 2
-    for outcome in report.outcomes:
-        for audit in outcome.audits:
-            values = [audit.sheet, audit.row, audit.column, audit.cell, audit.before, audit.after, audit.action, audit.category, audit.severity, audit.note]
-            for c, value in enumerate(values, start=1):
-                _write_cell(ws, row_num, c, value)
-            if audit.severity == "warning":
-                ws.cell(row_num, 9).fill = PatternFill("solid", fgColor=AMBER)
-            elif audit.severity == "error":
-                ws.cell(row_num, 9).fill = PatternFill("solid", fgColor=RED)
-            row_num += 1
+    for audit in entries:
+        values = [audit.sheet, audit.row, audit.column, audit.cell, audit.before, audit.after, audit.action, audit.category, audit.severity, audit.note]
+        for c, value in enumerate(values, start=1):
+            _write_cell(ws, row_num, c, value)
+        if audit.severity == "warning":
+            ws.cell(row_num, 9).fill = PatternFill("solid", fgColor=AMBER)
+        elif audit.severity == "error":
+            ws.cell(row_num, 9).fill = PatternFill("solid", fgColor=RED)
+        row_num += 1
     widths = [18, 8, 8, 10, 30, 30, 26, 16, 10, 38]
-    _style_data_sheet(ws, row_num - 1, len(headers), widths)
+    _COMPACT_STYLED = row_num - 1 > MAX_STRIPED_AUDIT_ROWS
+    try:
+        _style_data_sheet(ws, row_num - 1, len(headers), widths)
+    finally:
+        _COMPACT_STYLED = False
+    if omitted:
+        ws.merge_cells(start_row=row_num + 1, start_column=1, end_row=row_num + 1, end_column=len(headers))
+        note = ws.cell(row_num + 1, 1, f"{omitted:,} lower-priority informational audit rows were omitted to keep this workbook responsive. All errors and warnings are listed above.")
+        note.font = Font(size=10, italic=True, color=MUTED)
 
 
 def _add_formula_sheet(wb: Workbook, formula_report, used: set[str]) -> None:
@@ -173,8 +207,17 @@ def _add_formula_sheet(wb: Workbook, formula_report, used: set[str]) -> None:
     headers = ["Sheet", "Cell", "Status", "Issues", "Original Formula", "Repaired Formula", "Applied", "Severity", "Note"]
     for c, header in enumerate(headers, start=1):
         _write_cell(ws, 1, c, header, "header")
+    records = list(formula_report.records)
+    omitted = 0
+    if len(records) > MAX_FORMULA_ROWS:
+        problem = [r for r in records if getattr(r, "issues", None) or getattr(r, "applied", False)]
+        rest = [r for r in records if not (getattr(r, "issues", None) or getattr(r, "applied", False))]
+        keep = problem[:MAX_FORMULA_ROWS]
+        keep.extend(rest[:max(0, MAX_FORMULA_ROWS - len(keep))])
+        omitted = len(records) - len(keep)
+        records = keep
     row_num = 2
-    for record in formula_report.records:
+    for record in records:
         values = [record.sheet, record.cell, record.status, record.issue_text(), record.formula, record.repaired_formula, "Yes" if record.applied else "No", record.severity, record.note]
         for c, value in enumerate(values, start=1):
             _write_cell(ws, row_num, c, value)
@@ -189,6 +232,10 @@ def _add_formula_sheet(wb: Workbook, formula_report, used: set[str]) -> None:
             _write_cell(ws, row_num, c, value)
         row_num += 1
     _style_data_sheet(ws, row_num - 1, len(headers), [18, 10, 14, 38, 50, 50, 9, 10, 34])
+    if omitted:
+        ws.merge_cells(start_row=row_num + 1, start_column=1, end_row=row_num + 1, end_column=len(headers))
+        note = ws.cell(row_num + 1, 1, f"{omitted:,} clean formula rows were omitted. Every formula with a problem or repair is listed above.")
+        note.font = Font(size=10, italic=True, color=MUTED)
 
 
 def _add_summary_sheet(wb: Workbook, analysis, report, used: set[str], formula_report=None) -> None:
@@ -303,7 +350,11 @@ def _add_summary_sheet(wb: Workbook, analysis, report, used: set[str], formula_r
 
 
 class WorkbookExporter:
-    def export(self, path: str | Path, report, analysis, formula_report=None) -> Path:
+    def export(self, path: str | Path, report, analysis, formula_report=None, progress=None) -> Path:
+        def _progress(pct, message):
+            if progress is not None:
+                progress(pct, message)
+        _progress(3, "Preparing clean workbook...")
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         wb = Workbook()
@@ -312,6 +363,7 @@ class WorkbookExporter:
         for index, outcome in enumerate(report.outcomes):
             name = "Cleaned_Data" if index == 0 else outcome.name
             _write_data_sheet(wb, outcome, _clean_sheet_name(name, used))
+            _progress(8 + int(56 * (index + 1) / max(1, len(report.outcomes))), f"Writing {outcome.name}...")
         _add_summary_sheet(wb, analysis, report, used, formula_report)
         _add_formula_sheet(wb, formula_report, used)
         _add_audit_sheet(wb, report, used)
@@ -333,7 +385,9 @@ class WorkbookExporter:
             wb.calculation.fullCalcOnLoad = True
         except Exception:
             pass
+        _progress(94, "Finalising workbook export...")
         wb.save(target)
+        _progress(100, "Export complete")
         return target
 
 

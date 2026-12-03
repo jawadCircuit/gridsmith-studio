@@ -38,6 +38,10 @@ except Exception:
 from formula_doctor import MiniFormulaEvaluator
 
 
+MAX_SHEET_CELLS = 3_000_000
+MAX_SHEET_ROWS = 150_000
+MAX_SHEET_COLUMNS = 200
+
 MAX_AUDIT_ROWS = 500_000
 EMAIL_RE = re.compile(r"^[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}$", re.I)
 PHONE_CHARS_RE = re.compile(r"^[+()\-\s.\d]{7,}$")
@@ -732,6 +736,28 @@ def _dedupe_headers(headers: Iterable[Any]) -> list[str]:
     return out
 
 
+class SheetTooLargeError(RuntimeError):
+    """Raised before memory-heavy work when a sheet is genuinely huge."""
+
+
+def _used_bounds(ws, vws=None):
+    """Return the real used range, ignoring styled-but-empty cells."""
+    max_row = 1
+    max_col = 1
+    for sheet in (ws, vws):
+        if sheet is None:
+            continue
+        for (row, col), cell in getattr(sheet, "_cells", {}).items():
+            if cell.value is not None:
+                max_row = max(max_row, int(row))
+                max_col = max(max_col, int(col))
+        for rng in sheet.merged_cells.ranges:
+            if rng.min_col <= 200:
+                max_row = max(max_row, int(rng.max_row))
+                max_col = max(max_col, int(rng.max_col))
+    return max_row, max_col
+
+
 def _cell_display(ws, vws, row: int, col: int, flatten: bool = False):
     cell = ws.cell(row=row, column=col)
     raw = cell.value
@@ -815,8 +841,28 @@ class DeepCleaner:
         vws = self.vwb[ws.title] if self.vwb is not None and ws.title in self.vwb.sheetnames else None
         progress(4, "Detecting the true header row...")
         header_row = detect_header_row(ws, vws)
-        max_row = min(max(ws.max_row, vws.max_row if vws is not None else ws.max_row), 200000)
-        max_col = min(max(ws.max_column, vws.max_column if vws is not None else ws.max_column), 200)
+        bound_row, bound_col = _used_bounds(ws, vws)
+        if bound_col > MAX_SHEET_COLUMNS:
+            raise SheetTooLargeError(
+                f"{ws.title!r} uses {bound_col:,} columns. Gridsmith caps a sheet at "
+                f"{MAX_SHEET_COLUMNS} columns so the preview stays responsive. Delete or move "
+                f"the extra columns, then try again. No data was changed."
+            )
+        if bound_row - header_row + 1 > MAX_SHEET_ROWS:
+            raise SheetTooLargeError(
+                f"{ws.title!r} has about {bound_row - header_row:,} data rows. Gridsmith "
+                f"caps a sheet at {MAX_SHEET_ROWS:,} rows. Split the file, or clean it in "
+                f"two passes. No data was changed."
+            )
+        max_row = max(bound_row, header_row)
+        max_col = max(bound_col, 1)
+        if (max_row - header_row + 1) * max_col > MAX_SHEET_CELLS:
+            raise SheetTooLargeError(
+                f"{ws.title!r} has about {(max_row - header_row + 1) * max_col:,} real cells "
+                f"({max_row - header_row:,} rows x {max_col} columns). Gridsmith caps a single "
+                f"sheet at {MAX_SHEET_CELLS:,} cells to stay stable. Split this sheet into "
+                f"smaller files, or clean it in two passes."
+            )
         merged_ranges = list(ws.merged_cells.ranges)
         grid: list[list[Any]] = []
         for row in range(header_row, max_row + 1):
@@ -1161,6 +1207,25 @@ class DeepCleaner:
             return df, 0
         return df.drop(index=drop).copy(), len(drop)
 
+    def _canonical_frame_keys(self, df):
+        """Build row keys in one pass instead of indexing the frame per row."""
+        keys = []
+        for row in df.to_numpy():
+            key = []
+            for value in row:
+                if _is_blank(value) or null_token(value):
+                    key.append("")
+                elif isinstance(value, _dt.datetime):
+                    key.append(value.date().isoformat())
+                elif isinstance(value, _dt.date):
+                    key.append(value.isoformat())
+                elif isinstance(value, float):
+                    key.append(repr(_as_clean_number(value)))
+                else:
+                    key.append(re.sub(r"\s+", " ", str(value)).strip().casefold())
+            keys.append(tuple(key))
+        return keys
+
     def _canonical_row_key(self, df, index):
         key = []
         for value in df.loc[index].tolist():
@@ -1182,8 +1247,7 @@ class DeepCleaner:
         keep = "first" if str(self.options.keep_duplicates).lower().startswith("first") else "last"
         seen = {}
         duplicate_rows = []
-        for idx in df.index:
-            key = self._canonical_row_key(df, idx)
+        for idx, key in zip(df.index, self._canonical_frame_keys(df)):
             if key in seen:
                 survivor = seen[key]
                 if keep == "first":
@@ -1207,8 +1271,8 @@ class DeepCleaner:
             return df, 0
         groups = defaultdict(list)
         positions = [list(df.columns).index(c) for c in ids]
-        for idx in df.index:
-            key = tuple(self._canonical_row_key(df, idx)[i] for i in positions)
+        for idx, row_key in zip(df.index, self._canonical_frame_keys(df)):
+            key = tuple(row_key[i] for i in positions)
             groups[key].append(idx)
         values = df.astype(object).where(pd.notna(df), None).copy()
         drop = []
@@ -1243,8 +1307,10 @@ class DeepCleaner:
             return df, 0
         seen = {}
         drop = []
-        for idx in df.index:
-            key = tuple(self._canonical_row_key(df, idx)[list(df.columns).index(c)] for c in cols)
+        columns = list(df.columns)
+        positions = [columns.index(c) for c in cols]
+        for idx, row_key in zip(df.index, self._canonical_frame_keys(df)):
+            key = tuple(row_key[i] for i in positions)
             if not any(key):
                 continue
             if key in seen:

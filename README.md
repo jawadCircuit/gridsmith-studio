@@ -101,6 +101,8 @@ Gridsmith Studio repairs formulas, deep-cleans messy sheets, audits outliers, sc
 
 - Outliers are **flagged, never deleted**. Duplicate rows are removed only under the active intensity policy.
 - Large workbooks are loaded and cleaned on worker threads; the UI stays responsive and shows live progress.
+- Big files degrade gracefully instead of hanging or crashing: loading, cleaning and export all run on worker threads with live progress, previews render the first 500 rows, and exports cap the audit/formula tabs at 15,000 rows (every error and warning is kept, with a note saying how many informational rows were skipped).
+- Sheets beyond 150,000 rows, 200 columns or 3 million cells are stopped with a clear explanation before the heavy work starts, and a file that would not fit in available RAM is refused up front. Your original is never touched.
 - Nothing is uploaded, phoned home, or logged remotely.
 
 ---
