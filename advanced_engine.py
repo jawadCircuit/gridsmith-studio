@@ -595,7 +595,7 @@ def _normalized_key(value: Any, header: str) -> tuple[str, str]:
     return "", ""
 
 
-def _canonical_quantity(value: Any, header: str) -> tuple[str, Any]:
+def _canonical_quantity(value: Any, header: str, explicit_unit: str = "") -> tuple[str, Any]:
     if isinstance(value, (date, datetime)):
         return "date", value.isoformat()
     try:
@@ -606,7 +606,7 @@ def _canonical_quantity(value: Any, header: str) -> tuple[str, Any]:
         return "text", _text(value)
     if pct:
         return "percent", Decimal(str(number))
-    unit_key = (unit or "").strip().lower()
+    unit_key = (unit or explicit_unit or "").strip().lower()
     conversions = {
         "kg": ("mass", Decimal("1000")),
         "kilogram": ("mass", Decimal("1000")),
@@ -635,13 +635,13 @@ def _canonical_quantity(value: Any, header: str) -> tuple[str, Any]:
     return "number", Decimal(str(number))
 
 
-def _values_equivalent(left: Any, right: Any, header: str) -> bool:
+def _equivalent_once(left: Any, right: Any, header: str, left_unit: str = "", right_unit: str = "") -> bool:
     if _is_blank(left) and _is_blank(right):
         return True
     if _is_blank(left) or _is_blank(right):
         return False
-    lkind, lval = _canonical_quantity(left, header)
-    rkind, rval = _canonical_quantity(right, header)
+    lkind, lval = _canonical_quantity(left, header, left_unit)
+    rkind, rval = _canonical_quantity(right, header, right_unit)
     if lkind == rkind and lkind in ("mass", "length", "volume", "time", "percent"):
         return abs(Decimal(str(lval)) - Decimal(str(rval))) <= max(Decimal("0.000001"), abs(Decimal(str(lval))) * Decimal("0.000001"))
     if lkind == rkind == "currency":
@@ -649,6 +649,16 @@ def _values_equivalent(left: Any, right: Any, header: str) -> bool:
     if lkind == rkind == "number":
         return abs(Decimal(str(lval)) - Decimal(str(rval))) <= max(Decimal("0.000001"), abs(Decimal(str(lval))) * Decimal("0.000001"))
     return _squash(left) == _squash(right)
+
+
+def _values_equivalent(left: Any, right: Any, header: str, left_units: tuple[str, ...] = (), right_units: tuple[str, ...] = ()) -> bool:
+    left_choices = left_units or ("",)
+    right_choices = right_units or ("",)
+    for left_unit in left_choices:
+        for right_unit in right_choices:
+            if _equivalent_once(left, right, header, left_unit, right_unit):
+                return True
+    return False
 
 
 def _is_conflict_column(header: str, values: list[Any]) -> bool:
@@ -666,6 +676,7 @@ class _EntityRow:
     row: int
     values: dict[str, Any]
     cells: dict[str, str]
+    units: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _collect_entity_rows(report, max_rows: int = 20000) -> list[_EntityRow]:
@@ -680,7 +691,11 @@ def _collect_entity_rows(report, max_rows: int = 20000) -> list[_EntityRow]:
                 return rows
             cell_values = {header: value for header, value in zip(headers, values)}
             cells = {header: f"{outcome.name}!{_cell_ref(int(index), position)}" for position, header in enumerate(headers, start=1)}
-            rows.append(_EntityRow(outcome.name, int(index), cell_values, cells))
+            units = {
+                header: tuple(getattr(outcome.profiles.get(header), "unit_options", ()) or ())
+                for header in headers
+            }
+            rows.append(_EntityRow(outcome.name, int(index), cell_values, cells, units))
     return rows
 
 
@@ -784,16 +799,16 @@ def build_entities(report, name_threshold: float = 0.93) -> EntityReport:
             values = [row.values.get(header) for row in member_rows if not _is_blank(row.values.get(header))]
             if len(values) < 2 or not _is_conflict_column(header, values):
                 continue
-            canonical = []
-            for value in values:
-                kind, canonical_value = _canonical_quantity(value, header)
-                canonical.append((kind, canonical_value))
-            distinct = []
-            for value in values:
-                if not any(_values_equivalent(value, seen, header) for seen in distinct):
-                    distinct.append(value)
+            distinct: list[tuple[Any, tuple[str, ...]]] = []
+            for row in member_rows:
+                value = row.values.get(header)
+                if _is_blank(value):
+                    continue
+                units = row.units.get(header, ())
+                if not any(_values_equivalent(value, seen, header, units, seen_units) for seen, seen_units in distinct):
+                    distinct.append((value, units))
             if len(distinct) > 1:
-                conflicts.append(f"{header}: " + " vs ".join(_text(value)[:40] for value in distinct[:3]))
+                conflicts.append(f"{header}: " + " vs ".join(_text(value)[:40] for value, _units in distinct[:3]))
                 for row in member_rows:
                     cell = row.cells.get(header)
                     if cell and len(conflict_cells) < 200:

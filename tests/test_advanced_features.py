@@ -166,6 +166,22 @@ class AdvancedReportTests(unittest.TestCase):
         number, unit, percent = parse_numeric("1.5 kg")
         self.assertEqual((number, unit, percent), (1.5, "kg", False))
 
+    def test_mixed_units_merge_without_false_conflict(self):
+        path = Path(self.tmp.name) / "units.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Data"
+        ws.append(["Email", "Amount", "Weight"])
+        ws.append(["a@example.com", 10, "1.5 kg"])
+        ws.append(["A@EXAMPLE.COM", 10, "1500 g"])
+        wb.save(path)
+        wb, values, fr, report = _clean_pair(path)
+        advanced = run_advanced(wb, report, fr, None)
+        self.assertEqual(len(advanced.entities.groups), 1)
+        group = advanced.entities.groups[0]
+        self.assertEqual(group.status, "Merge candidate")
+        self.assertEqual(group.conflicts, [])
+
     def test_stacked_and_side_by_side_zones(self):
         path = Path(self.tmp.name) / "zones.xlsx"
         wb = Workbook()

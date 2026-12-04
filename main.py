@@ -752,6 +752,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         for tree in (self.diff_tree, self.formula_tree):
             tree.delete(*tree.get_children())
         self._set_export_enabled(False)
+        if hasattr(self, "advanced_note"):
+            self.advanced_note.configure(text="Zones  --  |  locale  --  |  entities  --  |  forensics  --")
         self._refresh_ai_context_badge()
         self.apply_all_btn.configure(state="disabled")
         for btn in self.upgrade_buttons.values():

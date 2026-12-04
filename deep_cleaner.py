@@ -200,6 +200,7 @@ class ColumnProfile:
     missing: int = 0
     unique: int = 0
     unit: str = ""
+    unit_options: tuple[str, ...] = ()
     percent: bool = False
 
 
@@ -1282,6 +1283,9 @@ class DeepCleaner:
                     index=df.index,
                     dtype=object,
                 )
+            if units_seen:
+                profile.unit = units_seen.most_common(1)[0][0]
+                profile.unit_options = tuple(units_seen)
             profile.non_null = int(df[header].notna().sum())
             profile.missing = int(df[header].isna().sum())
             if self.cancelled():
