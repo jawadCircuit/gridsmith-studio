@@ -359,8 +359,23 @@ class DataAnalyzer:
         result.missing_by_column = dict(missing_by_column)
         result.column_risks = sorted(column_risks, key=lambda risk: -risk.score)[:20]
         if result.sheets:
-            result.health_before = round(float(np.mean([s.health_before for s in result.sheets])), 1)
-            result.health_after = round(float(np.mean([s.health_after for s in result.sheets])), 1)
+            # Empty helper/support tabs must not drag the workbook score to zero.
+            # Weight each sheet by its cleaned row count, and score only sheets
+            # that actually contain data.  The sheet breakdown still shows every
+            # tab, but the headline reflects the records a user can act on.
+            scored = [s for s in result.sheets if s.rows_after > 0]
+            if scored:
+                before_weight = sum(max(1, s.rows_before) for s in scored)
+                after_weight = sum(max(1, s.rows_after) for s in scored)
+                result.health_before = round(
+                    sum(s.health_before * max(1, s.rows_before) for s in scored) / max(1, before_weight), 1
+                )
+                result.health_after = round(
+                    sum(s.health_after * max(1, s.rows_after) for s in scored) / max(1, after_weight), 1
+                )
+            else:
+                result.health_before = 0.0
+                result.health_after = 0.0
             result.chart_frame = pd.concat([s.chart_frame for s in result.sheets], ignore_index=True, sort=False)
             result.chart_numeric_columns = list(dict.fromkeys([c for s in result.sheets for c in s.chart_numeric_columns]))[:5]
             result.chart_category_columns = list(dict.fromkeys([c for s in result.sheets for c in s.chart_category_columns]))[:4]
@@ -396,7 +411,7 @@ class DataAnalyzer:
     def _narrative(self, result: AnalysisResult) -> str:
         return (
             f"Gridsmith processed {result.rows:,} clean rows across {len(result.sheets)} sheet(s). "
-            f"The average Data Health Score improved from {result.health_before:.1f}% to {result.health_after:.1f}% ({result.grade()}). "
+            f"The row-weighted Data Health Score improved from {result.health_before:.1f}% to {result.health_after:.1f}% ({result.grade()}). "
             f"{result.changed_cells:,} cell-level fixes were logged, {result.formula_repaired:,} formulas were repaired, and "
             f"{result.outliers:,} anomalies were flagged for human review. "
             "Every offline engine ran locally with zero network access."

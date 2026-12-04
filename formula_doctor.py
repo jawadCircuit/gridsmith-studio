@@ -159,6 +159,7 @@ class FormulaReport:
     sheet_stats: dict[str, dict[str, int]] = field(default_factory=dict)
     options: FormulaOptions = field(default_factory=FormulaOptions)
     flattened: int = 0
+    circular_groups: int = 0
 
     @property
     def formulas_found(self) -> int:
@@ -198,6 +199,7 @@ class FormulaReport:
             "hardcoded": self.hardcoded_count,
             "hardcoded_applied": self.hardcoded_applied,
             "flattened": self.flattened,
+            "circular_groups": self.circular_groups,
         }
 
 
@@ -271,6 +273,120 @@ def _extract_dependencies(formula: str) -> list[str]:
         # Formula tokenisation is best-effort; never block the audit.
         pass
     return deps[:200]
+
+
+def _dangling_references(formula: str, bounds: dict[str, tuple[int, int]], default_sheet: str) -> list[str]:
+    """Return cell references that point far outside the sheet's used range."""
+    found: list[str] = []
+    for dependency in _extract_dependencies(formula):
+        sheet_name, body = _split_ref(dependency)
+        if sheet_name and "[" in sheet_name:
+            continue
+        target_sheet = sheet_name or default_sheet
+        max_row, max_col = bounds.get(target_sheet, (0, 0))
+        if max_row <= 0 or max_col <= 0:
+            continue
+        for part in re.split(r"[:,]", body):
+            match = re.fullmatch(r"\$?([A-Z]{1,3})\$?(\d+)", part.strip().upper())
+            if not match:
+                continue
+            try:
+                col = column_index_from_string(match.group(1))
+                row = int(match.group(2))
+            except Exception:
+                continue
+            if row > max_row + 20 or col > max_col + 10:
+                label = f"{sheet_name}!{part.strip()}" if sheet_name else part.strip()
+                if label not in found:
+                    found.append(label)
+    return found
+
+def _circular_reference_groups(records: list[FormulaRecord]) -> list[list[tuple[str, str]]]:
+    """Return strongly connected formula-cell groups (including self-loops)."""
+    nodes = {(record.sheet, record.cell.upper()): record for record in records}
+    adjacency: dict[tuple[str, str], list[tuple[str, str]]] = {node: [] for node in nodes}
+    for node, record in nodes.items():
+        for dependency in record.dependencies:
+            sheet_name, body = _split_ref(dependency)
+            if sheet_name and "[" in sheet_name:
+                continue
+            target_sheet = sheet_name or record.sheet
+            for part in re.split(r"[:,]", body):
+                match = re.fullmatch(r"\$?([A-Z]{1,3})\$?(\d+)", part.strip().upper())
+                if not match:
+                    continue
+                try:
+                    target = (target_sheet, f"{match.group(1)}{int(match.group(2))}")
+                except Exception:
+                    continue
+                if target in nodes and target not in adjacency[node]:
+                    adjacency[node].append(target)
+    indices: dict[tuple[str, str], int] = {}
+    lowlink: dict[tuple[str, str], int] = {}
+    on_stack: set[tuple[str, str]] = set()
+    stack: list[tuple[str, str]] = []
+    groups: list[list[tuple[str, str]]] = []
+    counter = 0
+    for start in nodes:
+        if start in indices:
+            continue
+        work: list[tuple[tuple[str, str], int]] = [(start, 0)]
+        while work:
+            node, edge_index = work.pop()
+            if edge_index == 0:
+                indices[node] = counter
+                lowlink[node] = counter
+                counter += 1
+                stack.append(node)
+                on_stack.add(node)
+            descend = False
+            neighbours = adjacency[node]
+            while edge_index < len(neighbours):
+                neighbour = neighbours[edge_index]
+                edge_index += 1
+                if neighbour not in indices:
+                    work.append((node, edge_index))
+                    work.append((neighbour, 0))
+                    descend = True
+                    break
+                if neighbour in on_stack:
+                    lowlink[node] = min(lowlink[node], indices[neighbour])
+            if descend:
+                continue
+            if lowlink[node] == indices[node]:
+                group: list[tuple[str, str]] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    group.append(member)
+                    if member == node:
+                        break
+                if len(group) > 1 or node in adjacency[node]:
+                    groups.append(group)
+            if work:
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[node])
+    return groups
+
+
+def _mark_circular_references(records: list[FormulaRecord]) -> int:
+    """Mark every formula that participates in a dependency cycle."""
+    groups = _circular_reference_groups(records)
+    by_node = {(record.sheet, record.cell.upper()): record for record in records}
+    for group in groups:
+        labels = [f"{sheet}!{cell}" for sheet, cell in sorted(group)]
+        shown = ", ".join(labels[:6]) + (" ..." if len(labels) > 6 else "")
+        for node in group:
+            record = by_node[node]
+            message = f"Circular reference ({len(group)} cell cycle): {shown}"
+            if message not in record.issues:
+                record.issues.append(message)
+            if not record.issue_kind:
+                record.issue_kind = "circular"
+            record.status = "Broken"
+            record.severity = "error"
+            record.auto_fixed = False
+    return len(groups)
 
 
 def _replace_function_typos(formula: str, masked: str) -> tuple[str, list[str]]:
@@ -387,6 +503,7 @@ class FormulaDoctor:
         self.progress = progress
         self.logger = logger or (lambda _msg: None)
         self._last_rows: dict[str, dict[int, int]] = {}
+        self._bounds: dict[str, tuple[int, int]] = {}
         self._build_last_rows()
 
     def _build_last_rows(self) -> None:
@@ -398,6 +515,7 @@ class FormulaDoctor:
             for col in range(1, max_col + 1):
                 rows[col] = _last_nonempty_row(vws, col, max_row)
             self._last_rows[ws.title] = rows
+            self._bounds[ws.title] = (max_row, max_col)
 
     def _report_progress(self, pct: int, message: str) -> None:
         if self.progress:
@@ -435,6 +553,8 @@ class FormulaDoctor:
             report.hardcoded.extend(hardcoded)
             stats["hardcoded"] = len(hardcoded)
             report.sheet_stats[ws.title] = stats
+        circular_cycles = _mark_circular_references(report.records)
+        report.circular_groups = circular_cycles
         self._report_progress(50, f"Formula audit complete: {report.formulas_found} formulas found")
         return report
 
@@ -479,6 +599,27 @@ class FormulaDoctor:
             if typo_notes:
                 issues.extend(typo_notes)
                 kinds.append("typo")
+        # Validate the functions that survived typo repair.  Previously this
+        # helper existed but was never wired into the audit, so names like
+        # NONEXISTENT were silently reported as healthy.
+        unknown = _unknown_functions(_mask_strings(repaired)[0])
+        for raw_name, suggestion in unknown:
+            message = f"Unknown function: {raw_name}"
+            if suggestion:
+                message += f" (did you mean {suggestion}?)"
+            if message not in issues:
+                issues.append(message)
+        if unknown:
+            kinds.append("unknown_function")
+        # References far outside the used range are dangling and usually survive
+        # from deleted rows/columns.  Flag them instead of calling them healthy.
+        dangling = _dangling_references(repaired, self._bounds, ws.title)
+        for reference in dangling:
+            message = f"Dangling reference: {reference} is outside the used range"
+            if message not in issues:
+                issues.append(message)
+        if dangling:
+            kinds.append("dangling_ref")
         if options.expand_ranges and not options.flatten:
             repaired, range_notes = _expand_aggregate_ranges(repaired, ws.title, last_rows)
             if range_notes:
@@ -498,7 +639,7 @@ class FormulaDoctor:
             rec_status = "Broken"
         if issues and not auto:
             rec_status = "Broken"
-        severity = "error" if any(k in kinds for k in ("broken_ref", "paren", "quote", "range_reversed")) else ("warning" if issues else "info")
+        severity = "error" if any(k in kinds for k in ("broken_ref", "paren", "quote", "range_reversed", "unknown_function", "dangling_ref", "circular")) else ("warning" if issues else "info")
         return FormulaRecord(
             sheet=ws.title,
             cell=cell.coordinate,

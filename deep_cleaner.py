@@ -52,7 +52,12 @@ EMAIL_HINT_RE = re.compile(r"(e[-_ ]?mail|email address)", re.I)
 PHONE_HINT_RE = re.compile(r"(phone|mobile|cell|tel|telephone|contact no)", re.I)
 NAME_HINT_RE = re.compile(r"(full[ _-]?name|customer[ _-]?name|employee[ _-]?name|contact[ _-]?name|first[ _-]?name|last[ _-]?name|^name$)", re.I)
 ADDRESS_HINT_RE = re.compile(r"(address|street)", re.I)
-ID_HINT_RE = re.compile(r"(^id$|_id$|invoice|order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|account[ _-]?(no|num))", re.I)
+ID_HINT_RE = re.compile(r"(^id$|_id$|invoice|order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|account[ _-]?(code|no|num|id))", re.I)
+STRONG_ID_HINT_RE = re.compile(
+    r"(^id$|_id$|^(?:account|customer|client|employee|vendor|invoice|order|transaction|record)[ _-]?(?:id|code|no|num)$|"
+    r"(?:account|customer|client|employee|invoice|order|transaction)[ _-]?(?:id|code|no|num)$)",
+    re.I,
+)
 NUMERIC_HINT_RE = re.compile(r"(amount|price|revenue|cost|unit|qty|quantity|salary|tax|total|discount|score|age|value|balance|weight|height|margin|profit|spend|budget|rate)", re.I)
 NULL_TOKENS = {
     "nan", "none", "null", "nil", "n/a", "na", "n.a.", "#n/a", "<na>",
@@ -306,6 +311,11 @@ def clean_text(value: Any):
     text = re.sub(r"[ ]{2,}", " ", text)
     return text.strip()
 
+
+def _is_record_identifier(value: Any) -> bool:
+    """True for leading-zero account-like ids that must not be sprayed across columns."""
+    text = str(clean_text(value)).strip()
+    return bool(re.fullmatch(r"0\d{4,9}", text))
 
 def normalize_key(value: Any, remove_legal_suffix: bool = False) -> str:
     if value is None or (isinstance(value, float) and math.isnan(value)):
@@ -877,6 +887,7 @@ class DeepCleaner:
                 values.append(_cell_display(ws, vws, row, col, flatten=False))
             grid.append(values)
         merged_fills: list[tuple[int, int, int, int, Any]] = []
+        skipped_record_merges: list[tuple[int, int, Any]] = []
         for rng in merged_ranges:
             if rng.max_row < header_row:
                 continue
@@ -884,10 +895,17 @@ class DeepCleaner:
             if top is None and vws is not None:
                 top = vws.cell(rng.min_row, rng.min_col).value
             if rng.min_col <= max_col and rng.min_row >= header_row:
+                width = rng.max_col - rng.min_col + 1
+                # A merged row whose only value is the record id must stay sparse.
+                # Copying that id across every column corrupts unrelated fields.
+                if rng.min_row > header_row and width >= 3 and _is_record_identifier(top):
+                    skipped_record_merges.append((rng.min_row, rng.min_col, top))
+                    continue
                 for r in range(max(rng.min_row, header_row), min(rng.max_row, max_row) + 1):
                     for c in range(rng.min_col, min(rng.max_col, max_col) + 1):
                         grid[r - header_row][c - 1] = top
                 merged_fills.append((rng.min_row, rng.max_row, rng.min_col, rng.max_col, top))
+        raw_header_labels = [value for value in (grid[0] if grid else []) if not _is_blank(value)]
         headers = _dedupe_headers(compose_header_labels(ws, vws, header_structure, max_col))
         source_headers = list(headers)
         source_columns = {header: i + 1 for i, header in enumerate(headers)}
@@ -932,6 +950,13 @@ class DeepCleaner:
             structural.append(f"Unmerged {len(merged_ranges)} merged region(s) and propagated group labels")
             for (r1, r2, c1, c2, value) in merged_fills:
                 audits.append(AuditEntry(ws.title, r1, c1, f"{get_column_letter(c1)}{r1}", "Merged region", value, "Unmerged / forward-filled", "Structure", "info"))
+        if skipped_record_merges:
+            structural.append(f"Kept {len(skipped_record_merges)} identifier-only merged row(s) sparse instead of copying the ID")
+            for row_number, col, value in skipped_record_merges:
+                self._add_audit(audits, AuditEntry(
+                    ws.title, row_number, col, f"{get_column_letter(col)}{row_number}", "Merged record row", value,
+                    "Kept sparse", "Merged record id not copied across columns", "Structure", "warning",
+                ))
         before_rows = len(before_df)
         nonempty_row_mask = ~before_df.apply(lambda r: all(_is_blank(v) for v in r), axis=1)
         removed_empty_rows = int((~nonempty_row_mask).sum())
@@ -960,12 +985,22 @@ class DeepCleaner:
             if filled_count:
                 structural.append(f"Forward-filled {filled_count} hierarchical group cell(s)")
         after_df = before_df.copy()
+        progress(10, "Realigning shifted records...")
+        if len(after_df) > 1:
+            after_df, shifted_rows = self._realign_shifted_rows(ws, after_df, audits)
+            if shifted_rows:
+                structural.append(f"Realigned {shifted_rows} shifted row(s) without dropping data")
         progress(12, "Normalising whitespace, encodings, and cell values...")
         profiles = self._clean_cells(ws, after_df, audits, progress)
         after_df = after_df.drop(columns=[c for c in after_df.columns if after_df[c].apply(_is_blank).all()])
+        progress(42, "Removing repeated header rows...")
+        if self.options.drop_summary_rows and len(after_df) > 1:
+            after_df, repeated_headers = self._drop_repeated_header_rows(ws, after_df, raw_header_labels, audits)
+            if repeated_headers:
+                structural.append(f"Removed {repeated_headers} repeated header row(s) inside the table")
         progress(44, "Dropping summary and total rows...")
         if self.options.drop_summary_rows and len(after_df) > 1:
-            after_df, dropped_summary = self._drop_summary_rows(ws, after_df)
+            after_df, dropped_summary = self._drop_summary_rows(ws, after_df, audits)
             if dropped_summary:
                 structural.append(f"Dropped {dropped_summary} TOTAL/SUBTOTAL summary row(s)")
         progress(46, "Merging duplicate records...")
@@ -1212,23 +1247,100 @@ class DeepCleaner:
             progress(12 + int(34 * c_pos / ncols), f"Normalising {header}...")
         return profiles
 
-    def _drop_summary_rows(self, ws, df):
-        """Remove TOTAL / SUBTOTAL / GRAND TOTAL label rows that are not records."""
-        if df.empty:
+    def _drop_repeated_header_rows(self, ws, df, header_labels, audits):
+        """Remove header rows repeated in the middle of a data sheet."""
+        labels = {str(clean_text(v)).strip().casefold() for v in header_labels if not _is_blank(v)}
+        if len(labels) < 3 or df.empty:
             return df, 0
-        label_re = re.compile(r"(?i)^\s*(?:grand\s+)?(?:sub\s*)?total\b|^\s*sum\b|^\s*overall\s+total\b")
         drop = []
         for idx in df.index:
-            row = df.loc[idx].tolist()
-            nonblank = [v for v in row if not _is_blank(v)]
-            if not nonblank or len(nonblank) > 4:
+            values = [str(clean_text(v)).strip().casefold() for v in df.loc[idx].tolist() if not _is_blank(v)]
+            if len(values) < 3:
                 continue
-            texts = [str(v).strip() for v in nonblank if isinstance(v, str)]
-            if any(label_re.search(v) for v in texts):
-                drop.append(idx)
+            hits = sum(1 for value in values if value in labels)
+            if hits < max(3, math.ceil(len(values) * 0.8)):
+                continue
+            drop.append(idx)
+            self._add_audit(audits, AuditEntry(
+                ws.title, int(idx), 1, f"A{idx}", "Repeated header", "Removed",
+                "Repeated header row removed", "Structure", "warning",
+                f"Matched {hits} of {len(values)} header label(s)",
+            ))
         if not drop:
             return df, 0
         return df.drop(index=drop).copy(), len(drop)
+
+    def _drop_summary_rows(self, ws, df, audits):
+        """Remove TOTAL / SUBTOTAL / GRAND TOTAL rows, including mid-table traps."""
+        if df.empty:
+            return df, 0
+        exact_re = re.compile(r"(?i)^\s*(?:grand\s+)?(?:sub\s*)?total\s*$|^\s*sum\s*$")
+        strong_re = re.compile(
+            r"(?i)^\s*(?:(?:grand\s+)?sub\s*total|total[ _-]*(?:row|line))(?:[ _-]*\d+)?\s*$"
+            r"|do\s+not\s+double\s+count"
+        )
+        drop = []
+        max_col = max(1, len(df.columns))
+        for idx in df.index:
+            row = df.loc[idx].tolist()
+            nonblank = [v for v in row if not _is_blank(v)]
+            if not nonblank:
+                continue
+            texts = [str(v).strip() for v in nonblank]
+            strong = [v for v in texts if strong_re.search(v)]
+            exact = [v for v in texts if exact_re.match(v)]
+            formula_count = sum(1 for v in nonblank if isinstance(v, str) and v.startswith("="))
+            if strong:
+                drop.append(idx)
+            elif exact and formula_count and len(nonblank) <= max(8, int(max_col * 0.55)):
+                drop.append(idx)
+            elif exact and len(nonblank) <= 4:
+                drop.append(idx)
+            else:
+                continue
+            self._add_audit(audits, AuditEntry(
+                ws.title, int(idx), 1, f"A{idx}", "Summary row", "Removed",
+                "TOTAL/SUBTOTAL row removed", "Structure", "warning",
+                f"{len(strong) + len(exact)} total label(s), {formula_count} formula(s)",
+            ))
+        if not drop:
+            return df, 0
+        return df.drop(index=drop).copy(), len(drop)
+
+    def _realign_shifted_rows(self, ws, df, audits):
+        """Move account-style values out of a phone/ZIP column when the ID is blank."""
+        if len(df) < 2:
+            return df, 0
+        id_col = next((c for c in df.columns if re.search(r"(?i)account[ _-]?(?:code|no|num|id)$|(?:^|\| )id$", str(c))), None)
+        zip_col = next((c for c in df.columns if re.search(r"(?i)(?:^|[ _|])(zip|postal|phone|mobile|tel)(?:$|[ _|])", str(c))), None)
+        if not id_col or not zip_col or id_col == zip_col:
+            return df, 0
+        zip_nonblank = [v for v in df[zip_col].tolist() if not _is_blank(v)]
+        phone_like = sum(
+            1 for v in zip_nonblank
+            if len(re.sub(r"\D", "", str(v))) >= 10 or str(v).strip().startswith("+")
+        )
+        if not zip_nonblank or phone_like / len(zip_nonblank) < 0.5:
+            return df, 0
+        id_position = list(df.columns).index(id_col) + 1
+        moved = 0
+        for idx in df.index:
+            if not _is_blank(df.at[idx, id_col]):
+                continue
+            candidate = clean_text(df.at[idx, zip_col])
+            if not re.fullmatch(r"0\d{4,9}", candidate):
+                continue
+            if _is_blank(df.at[idx, id_col]):
+                df.at[idx, id_col] = candidate
+                df.at[idx, zip_col] = None
+                moved += 1
+                self._add_audit(audits, AuditEntry(
+                    ws.title, int(idx), id_position, f"{get_column_letter(id_position)}{idx}",
+                    "", candidate, "Shifted row realigned", "Structure", "warning",
+                    f"Moved account-style value from {zip_col} to {id_col}",
+                ))
+        return df, moved
+
 
     def _canonical_frame_keys(self, df):
         """Build row keys in one pass instead of indexing the frame per row."""
@@ -1285,17 +1397,58 @@ class DeepCleaner:
             self._add_audit(audits, AuditEntry(ws.title, int(idx), 1, f"A{idx}", "Duplicate row", "Removed", "Exact duplicate removed", "Duplicate", "warning", "Keep-first/keep-last controls which row survives"))
         return df.drop(index=duplicate_rows).copy(), audits
 
+    def _identity_column(self, df) -> Optional[str]:
+        """Pick one genuinely identifying column for duplicate-row merging.
+
+        Only strong identifiers (account/customer/employee/invoice/order/record
+        ids) qualify.  Product codes such as SKU are deliberately excluded:
+        they identify a product, not a row, and using them collapses unrelated
+        transactions into a handful of survivors.
+        """
+        rows = max(1, len(df))
+        candidates: list[tuple[float, float, int, str]] = []
+        for pos, col in enumerate(df.columns):
+            if not STRONG_ID_HINT_RE.search(str(col)):
+                continue
+            nonblank = [v for v in df[col].tolist() if not _is_blank(v) and not null_token(v)]
+            if len(nonblank) < 3:
+                continue
+            canonical = [
+                str(v).strip().casefold() if not isinstance(v, float) else repr(_as_clean_number(v))
+                for v in nonblank
+            ]
+            unique = len(set(canonical))
+            uniqueness = unique / len(nonblank)
+            fill = len(nonblank) / rows
+            # A column repeated across most rows is a category, not an identity.
+            if uniqueness < 0.85 or fill < 0.25:
+                continue
+            candidates.append((uniqueness, fill, -pos, col))
+        if not candidates:
+            return None
+        return max(candidates)[3]
+
     def _merge_duplicate_rows(self, ws, df, audits):
-        """Merge rows sharing an identity key but differing only in blank cells."""
+        """Merge sparse duplicate rows sharing a trustworthy identity key.
+
+        Two rows are merged only when every populated non-key field agrees.
+        Blank cells are filled from the duplicate; no populated value is ever
+        overwritten.  This prevents the old behaviour where rows sharing a SKU
+        were stacked into one another and identifiers leaked across columns.
+        """
         if df.empty or len(df.columns) < 2:
             return df, 0
-        ids = [c for c in df.columns if ID_HINT_RE.search(str(c))]
-        if not ids:
+        identity = self._identity_column(df)
+        if identity is None:
             return df, 0
+        id_pos = list(df.columns).index(identity)
+        canonical_rows = self._canonical_frame_keys(df)
+        key_by_index = dict(zip(df.index, canonical_rows))
         groups = defaultdict(list)
-        positions = [list(df.columns).index(c) for c in ids]
-        for idx, row_key in zip(df.index, self._canonical_frame_keys(df)):
-            key = tuple(row_key[i] for i in positions)
+        for idx, row_key in key_by_index.items():
+            key = row_key[id_pos]
+            if not key:
+                continue
             groups[key].append(idx)
         values = df.astype(object).where(pd.notna(df), None).copy()
         drop = []
@@ -1304,9 +1457,21 @@ class DeepCleaner:
             if len(rows) < 2:
                 continue
             base = rows[0]
+            base_key = key_by_index[base]
             for other in rows[1:]:
+                other_key = key_by_index[other]
+                if any(
+                    other_key[i] and base_key[i] and other_key[i] != base_key[i]
+                    for i in range(len(base_key))
+                    if i != id_pos
+                ):
+                    # Same account/product code but conflicting business values:
+                    # these are separate transactions, not duplicate rows.
+                    continue
                 filled = False
                 for c_pos, col in enumerate(df.columns, start=1):
+                    if c_pos - 1 == id_pos:
+                        continue
                     if _is_blank(values.at[base, col]) and not _is_blank(values.at[other, col]):
                         values.at[base, col] = values.at[other, col]
                         self._add_audit(audits, AuditEntry(ws.title, int(base), c_pos, f"{get_column_letter(c_pos)}{base}", "BLANK", values.at[base, col], "Duplicate row merged", "Duplicate", "info", f"Blank filled from duplicate row {other}"))
@@ -1318,6 +1483,7 @@ class DeepCleaner:
             return df, 0
         keep_rows = [i for i in df.index if i not in set(drop)]
         return values.loc[keep_rows].copy(), merged
+
 
     def _fuzzy_row_dedupe(self, ws, df, audits, profiles):
         """Remove rows that match on every business field except the record ID and free-text notes."""
