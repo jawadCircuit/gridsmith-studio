@@ -115,7 +115,7 @@ def _translate_formula(formula: str, source_row: Any, export_row: int, col_lette
         return formula
 
 
-def _write_data_sheet(wb: Workbook, outcome, sheet_name: str) -> None:
+def _write_data_sheet(wb: Workbook, outcome, sheet_name: str):
     ws = wb.create_sheet(sheet_name)
     df = outcome.after_df
     headers = [str(c) for c in df.columns]
@@ -158,6 +158,7 @@ def _write_data_sheet(wb: Workbook, outcome, sheet_name: str) -> None:
             ws.add_table(table)
         except Exception:
             pass
+    return ws
 
 
 def _add_audit_sheet(wb: Workbook, report, used: set[str]) -> None:
@@ -201,12 +202,16 @@ def _add_audit_sheet(wb: Workbook, report, used: set[str]) -> None:
 
 
 def _add_formula_sheet(wb: Workbook, formula_report, used: set[str]) -> None:
-    if formula_report is None:
-        return
     ws = wb.create_sheet(_clean_sheet_name("Formula_Audit", used))
     headers = ["Sheet", "Cell", "Status", "Issues", "Original Formula", "Repaired Formula", "Applied", "Severity", "Note"]
     for c, header in enumerate(headers, start=1):
         _write_cell(ws, 1, c, header, "header")
+    if formula_report is None:
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
+        note = ws.cell(2, 1, "No formula audit data was available for this export.")
+        note.font = Font(size=10, italic=True, color=MUTED)
+        _style_data_sheet(ws, 1, len(headers), [18, 10, 14, 38, 50, 50, 9, 10, 34])
+        return
     records = list(formula_report.records)
     omitted = 0
     if len(records) > MAX_FORMULA_ROWS:
@@ -365,7 +370,10 @@ class WorkbookExporter:
             raise ValueError("No cleaned data rows to export.")
         for index, outcome in enumerate(data_outcomes):
             name = "Cleaned_Data" if index == 0 else outcome.name
-            _write_data_sheet(wb, outcome, _clean_sheet_name(name, used))
+            ws = _write_data_sheet(wb, outcome, _clean_sheet_name(name, used))
+            state = getattr(outcome, "sheet_state", "visible") or "visible"
+            if state in ("visible", "hidden", "veryHidden"):
+                ws.sheet_state = state
             _progress(8 + int(56 * (index + 1) / max(1, len(data_outcomes))), f"Writing {outcome.name}...")
         if not client_ready:
             _add_summary_sheet(wb, analysis, report, used, formula_report)
@@ -389,6 +397,8 @@ class WorkbookExporter:
             wb.properties.title = "Cleaned Data"
             wb.properties.creator = ""
             wb.properties.description = ""
+        if wb.worksheets and all(ws.sheet_state != "visible" for ws in wb.worksheets):
+            wb.worksheets[0].sheet_state = "visible"
         try:
             wb.calculation.fullCalcOnLoad = True
         except Exception:

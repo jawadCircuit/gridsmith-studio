@@ -48,11 +48,20 @@ MAX_AUDIT_ROWS = 500_000
 EMAIL_RE = re.compile(r"^[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}$", re.I)
 PHONE_CHARS_RE = re.compile(r"^[+()\-\s.\d]{7,}$")
 DATE_HINT_RE = re.compile(r"(date|day|month|year|created|updated|joined|birth|dob|timestamp)", re.I)
+DATE_GUARD_RE = re.compile(
+    r"(?i)(?:^|[ _-])(?:id|idx|index|code|no|num|number|key|score|rank|qty|quantity|"
+    r"amount|price|cost|salary|balance|count|total)(?:$|[ _-])"
+)
 EMAIL_HINT_RE = re.compile(r"(e[-_ ]?mail|email address)", re.I)
 PHONE_HINT_RE = re.compile(r"(phone|mobile|cell|tel|telephone|contact no)", re.I)
 NAME_HINT_RE = re.compile(r"(full[ _-]?name|customer[ _-]?name|employee[ _-]?name|contact[ _-]?name|first[ _-]?name|last[ _-]?name|^name$)", re.I)
 ADDRESS_HINT_RE = re.compile(r"(address|street)", re.I)
-ID_HINT_RE = re.compile(r"(^id$|_id$|invoice|order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|account[ _-]?(code|no|num|id))", re.I)
+ID_HINT_RE = re.compile(
+    r"(^id$|_id$|(?:^|[ _-])(?:id|idx|index|code)(?:$|[ _-])|invoice|"
+    r"order[ _-]?(id|no|num)|reference|ref[ _-]?no|sku|barcode|"
+    r"account[ _-]?(code|no|num|id))",
+    re.I,
+)
 STRONG_ID_HINT_RE = re.compile(
     r"(^id$|_id$|^(?:account|customer|client|employee|vendor|invoice|order|transaction|record)[ _-]?(?:id|code|no|num)$|"
     r"(?:account|customer|client|employee|invoice|order|transaction)[ _-]?(?:id|code|no|num)$)",
@@ -214,6 +223,7 @@ class SheetOutcome:
     pivot_tables: dict[str, pd.DataFrame] = field(default_factory=dict)
     summary_row: bool = False
     upgrades_applied: list[str] = field(default_factory=list)
+    sheet_state: str = "visible"
     health_before: float = 0.0
     health_after: float = 0.0
     stats: dict[str, Any] = field(default_factory=dict)
@@ -500,6 +510,27 @@ def _robust_days_in_month(year, month):
         return 29 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 28
     return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
 
+def _looks_like_date_text(value: Any) -> bool:
+    """True only for text that actually looks like a date, not a plain number."""
+    text = clean_text(value)
+    if not text:
+        return False
+    low = text.lower().strip()
+    if low in RELATIVE_DATE_DAYS:
+        return True
+    if re.fullmatch(r"0\d{1,7}", text):
+        return False
+    if re.fullmatch(r"[+-]?\d{1,4}(?:\.\d+)?", text):
+        return False
+    if re.fullmatch(r"\d{5}(?:\.0+)?", text):
+        return True
+    if re.fullmatch(r"\d{8}", text):
+        return True
+    if re.search(r"(?i)(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", text):
+        return True
+    return bool(re.search(r"\d{1,4}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{1,4})?", text))
+
+
 def robust_parse_date(value, dayfirst=None):
     """Return (date, fmt, ambiguous, invalid). Handles serials, relative words,
     impossible dates, and column-level day/month order."""
@@ -526,6 +557,8 @@ def robust_parse_date(value, dayfirst=None):
     if not text:
         return None, "", False, False
     if EXCEL_ERROR_RE.match(text.strip()):
+        return None, "", False, False
+    if re.fullmatch(r"0\d{1,7}", text) or re.fullmatch(r"[+-]?\d{1,4}(?:\.\d+)?", text):
         return None, "", False, False
     low = text.lower().strip()
     rel = {"today": 0, "yesterday": -1, "tomorrow": 1,
@@ -667,7 +700,8 @@ def normalize_email(value: Any) -> Optional[str]:
 
 
 def normalize_phone(value: Any, region: str = "US") -> Optional[str]:
-    text = clean_text(value)
+    cleaned = clean_text(value)
+    text = str(cleaned).strip() if cleaned is not None else ""
     if not text:
         return None
     if phonenumbers is not None:
@@ -1046,6 +1080,7 @@ class DeepCleaner:
             outliers=outliers,
             profiles=profiles,
             structural=structural,
+            sheet_state=getattr(ws, "sheet_state", "visible") or "visible",
             elapsed=time.time() - started,
         )
         outcome.stats = {
@@ -1117,6 +1152,7 @@ class DeepCleaner:
                 continue
             sample = nonblank.head(500).tolist()
             is_date_hint = bool(DATE_HINT_RE.search(header_text))
+            is_date_guard = bool(DATE_GUARD_RE.search(header_text))
             is_email_hint = bool(EMAIL_HINT_RE.search(header_text))
             is_phone_hint = bool(PHONE_HINT_RE.search(header_text))
             is_name_hint = bool(NAME_HINT_RE.search(header_text))
@@ -1138,7 +1174,7 @@ class DeepCleaner:
                     date_hits += 1
                 elif isinstance(value, str):
                     parsed_date, _, _, _invalid = robust_parse_date(value, dayfirst)
-                    if parsed_date is not None:
+                    if parsed_date is not None and not is_date_guard and _looks_like_date_text(value):
                         date_hits += 1
                     number, unit, pct = parse_numeric(value)
                     if number is not None:
@@ -1153,7 +1189,8 @@ class DeepCleaner:
                         phone_hits += 1
                 elif isinstance(value, (int, float)) and not isinstance(value, bool):
                     numeric_hits += 1
-                    if 20000 <= float(value) <= 80000:
+                    if (not is_date_guard and not is_numeric_hint and not is_id_hint
+                            and 20000 <= float(value) <= 80000):
                         date_hits += 1
             n = max(1, len(sample))
             date_ratio = date_hits / n
@@ -1165,12 +1202,16 @@ class DeepCleaner:
                 kind = "email"
             elif is_phone_hint or (phone_ratio >= 0.60 and not is_date_hint):
                 kind = "phone"
-            elif is_id_hint:
-                kind = "id"
-            elif is_date_hint or (date_ratio >= 0.80 and not is_numeric_hint):
+            elif is_id_hint or is_date_guard:
+                kind = "id" if is_id_hint else "numeric"
+                if is_date_guard and not is_id_hint and numeric_ratio < 0.88:
+                    kind = "text"
+            elif is_date_hint and date_ratio >= 0.50:
                 kind = "date"
             elif is_numeric_hint or numeric_ratio >= 0.88:
                 kind = "numeric"
+            elif date_ratio >= 0.80 and not is_numeric_hint:
+                kind = "date"
             elif is_name_hint and not is_category_hint:
                 kind = "name"
             elif is_category_hint:
@@ -1308,37 +1349,45 @@ class DeepCleaner:
         return df.drop(index=drop).copy(), len(drop)
 
     def _realign_shifted_rows(self, ws, df, audits):
-        """Move account-style values out of a phone/ZIP column when the ID is blank."""
+        """Shift an entire record left when its leading cells are blank.
+
+        A row that arrives one or two columns late is moved as a whole, not
+        just its identifier.  That keeps every field under its real header and
+        prevents a phantom trailing column from being created.
+        """
         if len(df) < 2:
             return df, 0
-        id_col = next((c for c in df.columns if re.search(r"(?i)account[ _-]?(?:code|no|num|id)$|(?:^|\| )id$", str(c))), None)
-        zip_col = next((c for c in df.columns if re.search(r"(?i)(?:^|[ _|])(zip|postal|phone|mobile|tel)(?:$|[ _|])", str(c))), None)
-        if not id_col or not zip_col or id_col == zip_col:
+        columns = list(df.columns)
+        id_col = next((c for c in columns if re.search(r"(?i)(?:account|acct)[ _-]?(?:code|no|num|id)$", str(c))), None)
+        if id_col is None:
+            id_col = next((c for c in columns if STRONG_ID_HINT_RE.search(str(c))), None)
+        if id_col is None:
             return df, 0
-        zip_nonblank = [v for v in df[zip_col].tolist() if not _is_blank(v)]
-        phone_like = sum(
-            1 for v in zip_nonblank
-            if len(re.sub(r"\D", "", str(v))) >= 10 or str(v).strip().startswith("+")
-        )
-        if not zip_nonblank or phone_like / len(zip_nonblank) < 0.5:
-            return df, 0
-        id_position = list(df.columns).index(id_col) + 1
+        id_position = columns.index(id_col) + 1
         moved = 0
         for idx in df.index:
             if not _is_blank(df.at[idx, id_col]):
                 continue
-            candidate = clean_text(df.at[idx, zip_col])
+            positions = [pos for pos, col in enumerate(columns, start=1) if not _is_blank(df.at[idx, col])]
+            if not positions:
+                continue
+            first_position = positions[0]
+            offset = first_position - id_position
+            if offset not in (1, 2):
+                continue
+            candidate = clean_text(df.at[idx, columns[first_position - 1]])
             if not re.fullmatch(r"0\d{4,9}", candidate):
                 continue
-            if _is_blank(df.at[idx, id_col]):
-                df.at[idx, id_col] = candidate
-                df.at[idx, zip_col] = None
-                moved += 1
-                self._add_audit(audits, AuditEntry(
-                    ws.title, int(idx), id_position, f"{get_column_letter(id_position)}{idx}",
-                    "", candidate, "Shifted row realigned", "Structure", "warning",
-                    f"Moved account-style value from {zip_col} to {id_col}",
-                ))
+            values = [df.at[idx, col] for col in columns]
+            for pos, col in enumerate(columns):
+                df.at[idx, col] = values[pos + offset] if pos + offset < len(values) else None
+            moved += 1
+            self._add_audit(audits, AuditEntry(
+                ws.title, int(idx), id_position, f"{get_column_letter(id_position)}{idx}",
+                "", candidate, "Shifted row realigned", "Structure", "warning",
+                f"Shifted entire row left by {offset} column(s); {candidate} moved from "
+                f"column {get_column_letter(first_position)} to {get_column_letter(id_position)}",
+            ))
         return df, moved
 
 
