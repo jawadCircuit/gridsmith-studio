@@ -278,6 +278,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.formula_mode.pack(fill="x", pady=(4, 0))
         self.restore_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(options, text="Restore hardcoded formula cells", variable=self.restore_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
+        self.client_ready_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(options, text="Client-ready file only (no audit tabs)", variable=self.client_ready_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
 
     def _build_chat_page(self):
         page = self.chat_page
@@ -1702,7 +1704,10 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             self._ui_queue.put(("progress", (pct, message)))
         def work():
             try:
-                target = WorkbookExporter().export(path, self.clean_report, self.analysis, self.formula_report, progress=progress)
+                target = WorkbookExporter().export(
+                    path, self.clean_report, self.analysis, self.formula_report,
+                    progress=progress, client_ready=self.client_ready_var.get(),
+                )
                 self._ui_queue.put(("exported", str(target)))
             except Exception as exc:
                 self._ui_queue.put(("error", f"Export failed:\n{exc}"))

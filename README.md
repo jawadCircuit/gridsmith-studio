@@ -18,7 +18,7 @@ The table below describes intended behavior, not proven features. Most of it is 
 | Formula Doctor | Detects syntax typos, unclosed parentheses, mismatched quotes, broken references, off-by-one ranges, unknown functions, dangling references, circular-reference cycles, and hardcoded overrides. Wraps risky formulas in `IFERROR`, expands short aggregate ranges, restores hardcoded cells, and can flatten formulas to cached values. |
 | Deep Cleaner | Promotes headers, unmerges and fills merged bands without spraying an ID across unrelated columns, removes ghost rows/columns, repeated header rows, and TOTAL/SUBTOTAL traps, realigns shifted account/phone rows, repairs invisible characters and mojibake, normalizes dates (including Excel serials, relative dates, impossible calendar dates, and ambiguous D/M/Y), currencies/units/emails/phones/names, strips null tokens and live DDE/formula payloads, coerces spelled numbers, deduplicates exact and fuzzy matches, and audits IQR / modified Z-score / negative / duplicate-ID anomalies. |
 | Analyzer | Computes a weighted Data Health Score, before/after deltas, a missing-cell map, outlier breakdown, prioritized review list, and executive narrative. |
-| Exporter | Produces a styled `.xlsx` with `Cleaned_Data`, `Formula_Audit`, `Cleanup_Audit`, `Executive_Summary`, and optional pivot tabs. Includes filters, frozen headers, column widths, live formulas, and outlier highlighting. |
+| Exporter | Produces a styled `.xlsx`. **Client-ready mode writes only cleaned data tabs** - no audit, health, summary, or pivot tabs. The full audit pack adds `Formula_Audit`, `Cleanup_Audit`, `Executive_Summary`, and optional pivots. Includes filters, frozen headers, column widths, live formulas, and outlier highlighting. |
 | Optional AI | Google Gemini, Groq, OpenRouter, OpenAI, or any OpenAI-compatible endpoint (Ollama, LM Studio, DeepSeek). Keys are encrypted with Windows DPAPI. Disabled by default. |
 
 ---
@@ -103,7 +103,7 @@ To build the EXE yourself after cloning, run `build_exe.ps1`; it writes `dist\Gr
    - **Formula Audit** - every formula, issue, repair, and hardcoded override, with per-sheet filtering.
    - **Charts & Insights** - health delta, largest blank columns, executive readout, outlier methods.
    - **One-Click Upgrades** - split full names/addresses, inject a live `SUM` row, add pivot tabs.
-7. **EXPORT** writes a new `.xlsx`. Your original file is never modified.
+7. **EXPORT** writes a new `.xlsx`. **Client-ready file only** is enabled by default, so the saved workbook contains only cleaned data tabs and can be sent straight to a client. Untick it if you also want the audit, health, and pivot tabs. Your original file is never modified.
 
 ### Safeguards and limits (not guarantees)
 

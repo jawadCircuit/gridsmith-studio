@@ -350,7 +350,7 @@ def _add_summary_sheet(wb: Workbook, analysis, report, used: set[str], formula_r
 
 
 class WorkbookExporter:
-    def export(self, path: str | Path, report, analysis, formula_report=None, progress=None) -> Path:
+    def export(self, path: str | Path, report, analysis, formula_report=None, progress=None, client_ready: bool = False) -> Path:
         def _progress(pct, message):
             if progress is not None:
                 progress(pct, message)
@@ -360,27 +360,35 @@ class WorkbookExporter:
         wb = Workbook()
         wb.remove(wb.active)
         used: set[str] = set()
-        for index, outcome in enumerate(report.outcomes):
+        data_outcomes = [outcome for outcome in report.outcomes if outcome.rows_after > 0]
+        if not data_outcomes:
+            raise ValueError("No cleaned data rows to export.")
+        for index, outcome in enumerate(data_outcomes):
             name = "Cleaned_Data" if index == 0 else outcome.name
             _write_data_sheet(wb, outcome, _clean_sheet_name(name, used))
-            _progress(8 + int(56 * (index + 1) / max(1, len(report.outcomes))), f"Writing {outcome.name}...")
-        _add_summary_sheet(wb, analysis, report, used, formula_report)
-        _add_formula_sheet(wb, formula_report, used)
-        _add_audit_sheet(wb, report, used)
-        for outcome in report.outcomes:
-            for pivot_name, pivot in outcome.pivot_tables.items():
-                if pivot is None or pivot.empty:
-                    continue
-                ws = wb.create_sheet(_clean_sheet_name(pivot_name, used))
-                for c, header in enumerate([str(x) for x in pivot.columns], start=1):
-                    _write_cell(ws, 1, c, header, "header")
-                for r_offset, row in enumerate(pivot.itertuples(index=False), start=2):
-                    for c, value in enumerate(row, start=1):
-                        _write_cell(ws, r_offset, c, value)
-                _style_data_sheet(ws, len(pivot) + 1, len(pivot.columns), [24] * len(pivot.columns))
-        wb.properties.title = "Gridsmith Studio Cleaned Workbook"
-        wb.properties.creator = "Gridsmith Studio"
-        wb.properties.description = "Offline cleanup report. No telemetry. No macros."
+            _progress(8 + int(56 * (index + 1) / max(1, len(data_outcomes))), f"Writing {outcome.name}...")
+        if not client_ready:
+            _add_summary_sheet(wb, analysis, report, used, formula_report)
+            _add_formula_sheet(wb, formula_report, used)
+            _add_audit_sheet(wb, report, used)
+            for outcome in report.outcomes:
+                for pivot_name, pivot in outcome.pivot_tables.items():
+                    if pivot is None or pivot.empty:
+                        continue
+                    ws = wb.create_sheet(_clean_sheet_name(pivot_name, used))
+                    for c, header in enumerate([str(x) for x in pivot.columns], start=1):
+                        _write_cell(ws, 1, c, header, "header")
+                    for r_offset, row in enumerate(pivot.itertuples(index=False), start=2):
+                        for c, value in enumerate(row, start=1):
+                            _write_cell(ws, r_offset, c, value)
+                    _style_data_sheet(ws, len(pivot) + 1, len(pivot.columns), [24] * len(pivot.columns))
+            wb.properties.title = "Gridsmith Studio Cleaned Workbook"
+            wb.properties.creator = "Gridsmith Studio"
+            wb.properties.description = "Offline cleanup report. No telemetry. No macros."
+        else:
+            wb.properties.title = "Cleaned Data"
+            wb.properties.creator = ""
+            wb.properties.description = ""
         try:
             wb.calculation.fullCalcOnLoad = True
         except Exception:
