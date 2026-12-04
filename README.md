@@ -25,8 +25,12 @@ The table below describes intended behavior, not proven features. Most of it is 
 
 ## Two ways to run it
 
-1. **Portable EXE (recommended):** double-click `dist\Gridsmith_Studio.exe`. No Python, no install, no administrator rights. The one-file bundle unpacks to `D:\Gridsmith-Studio\.cache\runtime` on first launch, so temporary files never fill the C: drive.
-2. **From source:** follow the setup below.
+1. **Direct EXE (recommended):** download `Gridsmith_Studio.exe` from the [latest GitHub release](https://github.com/jawadCircuit/gridsmith-studio/releases/latest) and double-click it. No Python, no git, no install, no administrator rights. The one-file bundle unpacks to a local `.cache\runtime` folder on first launch, so temporary files never fill the C: drive.
+2. **From source / git clone:** follow the setup below, then launch with `python main.py`.
+
+> The EXE is unsigned and the project is experimental. Windows SmartScreen may warn; only run the file if its SHA-256 matches the checksum published on the release page.
+
+To build the EXE yourself after cloning, run `build_exe.ps1`; it writes `dist\Gridsmith_Studio.exe`.
 
 ---
 
