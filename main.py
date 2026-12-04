@@ -69,6 +69,7 @@ from deep_cleaner import (
     split_full_address,
     split_full_name,
 )
+from advanced_engine import ProposalGuard, run_advanced
 from exporter import WorkbookExporter
 from formula_doctor import FormulaDoctor, FormulaOptions, FormulaReport as FormulaDoctorReport
 from sample_generator import generate_nightmare_workbook
@@ -139,6 +140,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.formula_report = None
         self.clean_report = None
         self.analysis = None
+        self.advanced_report = None
         self.current_outcome = None
         self.ai = AIPlugin()
         self._busy = False
@@ -280,6 +282,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         ctk.CTkCheckBox(options, text="Restore hardcoded formula cells", variable=self.restore_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
         self.client_ready_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(options, text="Omit audit tabs (client-ready file)", variable=self.client_ready_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
+        self.unpivot_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(options, text="Add unpivoted normalized view", variable=self.unpivot_var, font=self.f_small, checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_2, text_color=MUTED).pack(anchor="w", pady=(6, 0))
 
     def _build_chat_page(self):
         page = self.chat_page
@@ -630,6 +634,8 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.apply_all_btn.pack(side="left", padx=12, pady=10)
         self.upgrade_note = ctk.CTkLabel(footer, text="Upgrades run on the cleaned sheet.", font=self.f_tiny, text_color=MUTED)
         self.upgrade_note.pack(side="left", padx=10)
+        self.advanced_note = ctk.CTkLabel(footer, text="Zones  --  |  locale  --  |  entities  --  |  forensics  --", font=self.f_tiny, text_color=MUTED)
+        self.advanced_note.pack(side="right", padx=10)
 
     def _build_statusbar(self):
         bar = ctk.CTkFrame(self, height=28, fg_color=PANEL, corner_radius=0)
@@ -751,10 +757,11 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         for btn in self.upgrade_buttons.values():
             btn.configure(state="disabled")
 
-    def _results_ready(self, formula_report, clean_report, analysis):
+    def _results_ready(self, formula_report, clean_report, analysis, advanced=None):
         self.formula_report = formula_report
         self.clean_report = clean_report
         self.analysis = analysis
+        self.advanced_report = advanced
         self.progress.set(1.0)
         self.progress_label.configure(text=f"Done in {clean_report.elapsed:.1f}s. Export when ready.")
         self._set_busy(False)
@@ -778,6 +785,11 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
             btn.configure(state="normal")
         self.apply_all_btn.configure(state="normal")
         self._upgrade_note()
+        if advanced is not None:
+            summary = advanced.summary()
+            self.advanced_note.configure(text=f"Zones  {summary.get('zones', 0)}  |  locale  {summary.get('ambiguous_dates', 0)} ambiguous  |  entities  {summary.get('entity_groups', 0)} ({summary.get('entity_conflicts', 0)} conflicts)  |  forensics  {summary.get('forensics', 0)}")
+        else:
+            self.advanced_note.configure(text="Zones  --  |  locale  --  |  entities  --  |  forensics  --")
         self._render_formula_table()
         self._render_diff()
         self._render_charts()
@@ -923,6 +935,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         self.formula_report = None
         self.clean_report = None
         self.analysis = None
+        self.advanced_report = None
         self.current_outcome = None
         for child in self.sheet_scroll.winfo_children():
             child.destroy()
@@ -1029,7 +1042,9 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                 cleaner = DeepCleaner(wb, vwb, options, progress=progress)
                 report = cleaner.run(selected)
                 analysis = DataAnalyzer().analyze(report, fr)
-                self._ui_queue.put(("done", (fr, report, analysis)))
+                progress(90, "Detecting zones, locales, entities and forensic risks...")
+                advanced = run_advanced(wb, report, fr, options, unpivot=bool(self.unpivot_var.get()))
+                self._ui_queue.put(("done", (fr, report, analysis, advanced)))
             except Exception as exc:
                 detail = traceback.format_exc()
                 self._ui_queue.put(("error", f"Clean failed:\n{exc}\n\n{detail[-1500:]}"))
@@ -1395,6 +1410,12 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
         outcome = self.current_outcome
         if outcome is None or not actions:
             return
+        columns = {str(column) for column in outcome.after_df.columns}
+        actions, rejected = ProposalGuard(self.advanced_report).validate(actions, sheet=outcome.name, columns=columns)
+        if rejected:
+            self._ai_report(f"Blocked {len(rejected)} unsafe AI proposal(s): {rejected[0]}", AMBER)
+        if not actions:
+            return
         changed = apply_ai_cleanup_actions(outcome, actions)
         self._upgrade_note()
         self._render_diff()
@@ -1707,6 +1728,7 @@ class GridsmithApp(ctk.CTk, DnDWrapper):
                 target = WorkbookExporter().export(
                     path, self.clean_report, self.analysis, self.formula_report,
                     progress=progress, client_ready=self.client_ready_var.get(),
+                    advanced=getattr(self, "advanced_report", None),
                 )
                 self._ui_queue.put(("exported", str(target)))
             except Exception as exc:

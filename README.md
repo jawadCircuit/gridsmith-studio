@@ -23,6 +23,46 @@ The table below describes intended behavior, not proven features. Most of it is 
 
 ---
 
+## Advanced analysis and deterministic rules
+
+Beyond the baseline cleaner, Gridsmith now carries six advanced groups. Each is surfaced in the UI status line, in the exported audit tabs, and in a deterministic rules pack. All six are offline and run inside the normal **RUN DEEP CLEAN** pass.
+
+| Group | What it does | Where to see it |
+| --- | --- | --- |
+| Formula AST and symbolic audit | Parses formulas into an AST instead of regex-only checks. Flags symbolic contradictions (for example `=N7=O7` when the units disagree), constant dead branches such as `=IF(1=1,1,2)`, cross-row jumps, division by zero, and precision loss above `1e15` / `2^53`. Detects 1-, 2-, and 3-cell circular chains plus a blast-radius count. When a shifted row is realigned, same-row relative references are rewritten by the column offset, while absolute references are left alone. | `Formula_Symbolic`, `Formula_Audit` |
+| Layout and zone detection | Finds stacked tables, side-by-side tables, and transposed matrices. Column boundaries are computed per row band, so a blank spacer column splits side-by-side blocks instead of merging them. An optional normalized/unpivot view turns wide period columns into `Metric` / `Period` / `Value` rows. | `Table_Zones`, `Normalized_View` (opt-in checkbox) |
+| Multi-signal entity resolution | Links rows and sheets on normalized email/handle, phone digits, tax/account/entity IDs, exact identifiers, and name tokens across Latin, Bengali, Arabic, and CJK scripts. Matching is conflict-aware: clean groups can merge, while conflicting dates, amounts, names, or IDs are quarantined for review instead of silently overwritten. `1.5 kg` and `1500 g` are treated as equivalent quantities. | `Entity_Matches` |
+| Locale-aware dates | Scores DMY vs MDY evidence per column, honours ISO/regional metadata, records confidence for genuinely ambiguous dates, and applies a 2-digit-year pivot (default 1950). Numeric IDs, codes, risk scores, and leading-zero values stay text/numeric and are not date-parsed. The Excel/Lotus `1900-02-29` serial-60 artifact is refused and warned about rather than invented. | `Locale_Evidence` |
+| Subtotal, precision, and hidden-sheet forensics | Detects subtotal/grand-total double counting, protects leading zeros and high-precision numbers, and scans both `hidden` and `veryHidden` sheets for DDE payloads, command injection, external links, hardcodes, and circular loops. The scanner never changes sheet visibility. | `Forensics`, `Cleanup_Audit` |
+| Rules pack, replay, and proposal guard | Writes a canonical `rules.json` sidecar alongside the workbook: sorted keys, no timestamps, SHA-256 over the canonical body, plus a deterministic cell-level diff and diff hash. Replay refuses a tampered pack and reproduces the same cleaning path. BYOK proposals are accepted only for flagged low-confidence/ambiguous cells; deterministic security, schema, and audit rules remain authoritative. | `Rules`, `Change_Diff`, `<workbook>.rules.json` |
+
+### Headless CI usage
+
+The same engines are available without the UI:
+
+```powershell
+# Clean a workbook and emit the rules pack sidecar.
+python gridsmith_cli.py clean input.xlsx -o cleaned.xlsx
+
+# Client-ready data-only export (no audit tabs, no rules sidecar).
+python gridsmith_cli.py clean input.xlsx -o client.xlsx --client-ready
+
+# Include the normalized/unpivot view.
+python gridsmith_cli.py clean input.xlsx -o cleaned.xlsx --unpivot
+
+# Replay a hashed pack and verify zero drift.
+python gridsmith_cli.py replay input.xlsx --rules cleaned.rules.json -o replayed.xlsx
+
+# Write a deterministic cell-level diff between two workbooks.
+python gridsmith_cli.py diff before.xlsx after.xlsx -o changes.json
+```
+
+The exporter writes `<stem>.rules.json` in full-audit mode. Treat that file as the CI contract: keep it with the source, replay it instead of re-tuning heuristics, and fail the job if the SHA-256 check or replay validation fails.
+
+**Client-ready mode is opt-in.** It writes only cleaned data tabs, omits the audit tabs, and does not write the rules sidecar. Full exports keep `Executive_Summary`, `Formula_Audit`, `Cleanup_Audit`, `Table_Zones`, `Normalized_View`, `Locale_Evidence`, `Entity_Matches`, `Forensics`, `Formula_Symbolic`, `Rules`, and `Change_Diff` visible.
+
+---
+
 ## Two ways to run it
 
 1. **Direct EXE (recommended):** download `Gridsmith_Studio.exe` from the [latest GitHub release](https://github.com/jawadCircuit/gridsmith-studio/releases/latest) and double-click it. No Python, no git, no install, no administrator rights. The one-file bundle unpacks to a local `.cache\runtime` folder on first launch, so temporary files never fill the C: drive.
@@ -112,7 +152,7 @@ To build the EXE yourself after cloning, run `build_exe.ps1`; it writes `dist\Gr
 - The current code attempts hard safety caps: sheets beyond 150,000 rows, 200 columns, or 3 million cells are refused, and files that appear not to fit in available RAM are refused up front. Memory detection is best-effort, not a hard guarantee.
 - The cleaner works on an in-memory copy and the exporter writes a new `.xlsx`. The original file should not be modified, but verify that yourself before relying on it.
 - No telemetry or remote logging is intentionally included. If you enable the optional AI plugin, prompts are sent to the provider you configured.
-- There is no automated test suite and no formal correctness guarantee. Some features are only wired up far enough to work on the demo workbook.
+- The repository now has a focused regression suite in tests/ for the advanced groups (AST findings, shift rewrites, zones, locale evidence, entities, forensics, rules replay, proposal guard), but there is still no formal correctness guarantee. Some paths are only wired up far enough to work on the demo workbook.
 
 ## Known limitations
 
@@ -212,6 +252,8 @@ Gridsmith-Studio/
   ai_plugin.py             Optional BYOK plugin (isolated, opt-in)
   exporter.py              Styled multi-tab XLSX writer
   sample_generator.py      Nightmare_Audit_Demo.xlsx generator
+  gridsmith_cli.py         Headless clean / replay / diff runner
+  tests/                   Regression tests for the advanced groups
   requirements.txt         Pinned Python 3.12 dependencies
   Gridsmith_Studio.spec PyInstaller one-file build
   build_exe.ps1            Reproducible build script
@@ -228,7 +270,8 @@ Gridsmith-Studio/
 These commands catch syntax errors and start the UI. They do not prove that any repair is correct.
 
 ```powershell
-python -m py_compile main.py formula_doctor.py deep_cleaner.py analyzer.py ai_plugin.py exporter.py sample_generator.py
+python -m py_compile main.py formula_doctor.py deep_cleaner.py analyzer.py ai_plugin.py exporter.py sample_generator.py advanced_engine.py formula_ast.py gridsmith_cli.py
+python -m unittest discover -s tests -v
 python sample_generator.py
 python main.py
 ```

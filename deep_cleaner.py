@@ -38,6 +38,7 @@ except Exception:
     rf_process = None
 
 from formula_doctor import MiniFormulaEvaluator
+from formula_ast import rewrite_same_row_columns
 
 
 MAX_SHEET_CELLS = 3_000_000
@@ -1380,7 +1381,16 @@ class DeepCleaner:
                 continue
             values = [df.at[idx, col] for col in columns]
             for pos, col in enumerate(columns):
-                df.at[idx, col] = values[pos + offset] if pos + offset < len(values) else None
+                new_value = values[pos + offset] if pos + offset < len(values) else None
+                if isinstance(new_value, str) and new_value.startswith("="):
+                    new_value, rewritten = rewrite_same_row_columns(new_value, int(idx), offset, ws.title)
+                    if rewritten:
+                        self._add_audit(audits, AuditEntry(
+                            ws.title, int(idx), pos + 1, f"{get_column_letter(pos + 1)}{idx}",
+                            values[pos + offset], new_value, "Shift-aware formula rewrite", "Formula", "info",
+                            f"Moved relative column references left by {offset} to match the realigned row",
+                        ))
+                df.at[idx, col] = new_value
             moved += 1
             self._add_audit(audits, AuditEntry(
                 ws.title, int(idx), id_position, f"{get_column_letter(id_position)}{idx}",

@@ -354,8 +354,85 @@ def _add_summary_sheet(wb: Workbook, analysis, report, used: set[str], formula_r
         ws.column_dimensions[get_column_letter(idx)].width = width
 
 
+def _add_records_sheet(wb: Workbook, title: str, headers: list[str], rows: list[list[Any]], used: set[str], widths: Optional[list[int]] = None, limit: int = 15000) -> None:
+    ws = wb.create_sheet(_clean_sheet_name(title, used))
+    for c, header in enumerate(headers, start=1):
+        _write_cell(ws, 1, c, header, "header")
+    for r_offset, values in enumerate(rows[:limit], start=2):
+        for c, value in enumerate(values, start=1):
+            _write_cell(ws, r_offset, c, value)
+    if len(rows) > limit:
+        ws.cell(len(rows[:limit]) + 3, 1, f"{len(rows) - limit:,} additional rows omitted from this audit tab.").font = Font(size=10, italic=True, color=MUTED)
+    _style_data_sheet(ws, min(len(rows), limit) + 1, len(headers), widths or [24] * len(headers))
+
+
+def _add_advanced_sheets(wb: Workbook, advanced, used: set[str], rule_payload: Optional[dict[str, Any]] = None) -> None:
+    if advanced is None:
+        return
+    zone_rows = []
+    for zone in getattr(advanced, "zones", []) or []:
+        zone_rows.append([zone.sheet, zone.index, zone.range, zone.header_row, zone.orientation, zone.rows, zone.cols, zone.note])
+    if zone_rows:
+        _add_records_sheet(wb, "Table_Zones", ["Sheet", "Zone", "Range", "Header Row", "Orientation", "Rows", "Columns", "Note"], zone_rows, used, [24, 8, 20, 10, 14, 8, 9, 48])
+    normalized = list(getattr(advanced, "normalized_rows", []) or [])
+    if normalized:
+        headers: list[str] = []
+        for record in normalized:
+            for key in record:
+                if key not in headers:
+                    headers.append(str(key))
+        rows = [[record.get(header) for header in headers] for record in normalized]
+        _add_records_sheet(wb, "Normalized_View", headers, rows, used, [22] * len(headers), limit=5000)
+    locale_rows = []
+    for column in getattr(getattr(advanced, "locale", None), "columns", []) or []:
+        locale_rows.append([
+            column.sheet, column.column, column.total, column.iso, column.dmy, column.mdy,
+            column.ambiguous, column.decision, f"{column.confidence:.2f}",
+            "; ".join(column.warnings[:6]), "; ".join(column.ambiguous_values[:20]), "; ".join(column.suggestions[:20]),
+        ])
+    if locale_rows:
+        _add_records_sheet(wb, "Locale_Evidence", ["Sheet", "Column", "Values", "ISO", "DMY", "MDY", "Ambiguous", "Decision", "Confidence", "Warnings", "Ambiguous Values", "Suggestions"], locale_rows, used, [22, 22, 8, 7, 7, 7, 10, 12, 10, 60, 50, 50])
+    entity_rows = []
+    for group in getattr(getattr(advanced, "entities", None), "groups", []) or []:
+        entity_rows.append([
+            group.group_id, group.key, group.signal, "; ".join(group.rows[:200]),
+            "; ".join(group.cells[:200]), group.status, "; ".join(group.conflicts[:20]),
+            f"{group.confidence:.2f}", group.note,
+        ])
+    if entity_rows:
+        _add_records_sheet(wb, "Entity_Matches", ["Group", "Key", "Signal", "Rows", "Cells", "Status", "Conflicts", "Confidence", "Note"], entity_rows, used, [8, 36, 16, 50, 60, 16, 60, 10, 48])
+    forensic_rows = []
+    for finding in getattr(advanced, "forensics", []) or []:
+        forensic_rows.append([finding.sheet, finding.cell, finding.kind, finding.severity, finding.detail, finding.value, finding.suggestion])
+    for threat in getattr(advanced, "hidden_threats", []) or []:
+        forensic_rows.append([threat.sheet, threat.cell, threat.threat, threat.severity, threat.detail, threat.formula, "Inspect the hidden/very-hidden sheet without unhiding it."])
+    if forensic_rows:
+        _add_records_sheet(wb, "Forensics", ["Sheet", "Cell", "Kind", "Severity", "Detail", "Value", "Action"], forensic_rows, used, [22, 10, 22, 10, 70, 40, 50])
+    symbolic_rows = []
+    for finding in getattr(advanced, "formula_findings", []) or []:
+        symbolic_rows.append([finding.context, finding.kind, finding.severity, finding.detail, finding.formula[:500]])
+    for group in getattr(advanced, "formula_cycles", []) or []:
+        symbolic_rows.append([group[0], "cycle_group", "critical", " -> ".join(group[:20]), ""])
+    for cell, count in sorted((getattr(advanced, "blast_radius", {}) or {}).items()):
+        symbolic_rows.append([cell, "blast_radius", "warning", f"{count} downstream cell(s) would be affected.", ""])
+    if symbolic_rows:
+        _add_records_sheet(wb, "Formula_Symbolic", ["Where", "Finding", "Severity", "Detail", "Formula"], symbolic_rows, used, [22, 20, 10, 90, 70])
+    if rule_payload is not None:
+        rule_rows = []
+        for rule in rule_payload.get("rules", [])[:1000]:
+            rule_rows.append([rule.get("rule", ""), rule.get("action", ""), rule.get("scope", ""), rule.get("before", ""), rule.get("after", ""), rule.get("severity", ""), rule.get("note", "")])
+        if rule_rows:
+            _add_records_sheet(wb, "Rules", ["Rule", "Action", "Scope", "Before", "After", "Severity", "Note"], rule_rows, used, [26, 18, 22, 40, 40, 10, 54])
+        diff_rows = []
+        for change in rule_payload.get("cell_changes", [])[:10000]:
+            diff_rows.append([change.get("sheet", ""), change.get("field", ""), change.get("cell", ""), change.get("before", ""), change.get("after", "")])
+        if diff_rows:
+            _add_records_sheet(wb, "Change_Diff", ["Sheet", "Field", "Cell", "Before", "After"], diff_rows, used, [24, 24, 12, 40, 40])
+
+
+
 class WorkbookExporter:
-    def export(self, path: str | Path, report, analysis, formula_report=None, progress=None, client_ready: bool = False) -> Path:
+    def export(self, path: str | Path, report, analysis, formula_report=None, progress=None, client_ready: bool = False, advanced=None, rule_pack_path: str | Path | None = None, rule_pack_format: str = "json") -> Path:
         def _progress(pct, message):
             if progress is not None:
                 progress(pct, message)
@@ -375,10 +452,15 @@ class WorkbookExporter:
             if state in ("visible", "hidden", "veryHidden"):
                 ws.sheet_state = state
             _progress(8 + int(56 * (index + 1) / max(1, len(data_outcomes))), f"Writing {outcome.name}...")
+        rule_payload = None
+        if not client_ready and advanced is not None:
+            from advanced_engine import rule_pack_payload
+            rule_payload = rule_pack_payload(report, analysis, formula_report, advanced, client_ready=False)
         if not client_ready:
             _add_summary_sheet(wb, analysis, report, used, formula_report)
             _add_formula_sheet(wb, formula_report, used)
             _add_audit_sheet(wb, report, used)
+            _add_advanced_sheets(wb, advanced, used, rule_payload)
             for outcome in report.outcomes:
                 for pivot_name, pivot in outcome.pivot_tables.items():
                     if pivot is None or pivot.empty:
@@ -405,6 +487,11 @@ class WorkbookExporter:
             pass
         _progress(94, "Finalising workbook export...")
         wb.save(target)
+        if not client_ready and advanced is not None and rule_payload is not None:
+            from advanced_engine import write_rule_pack
+            rules_target = Path(rule_pack_path) if rule_pack_path is not None else target.with_name(target.stem + ".rules.json")
+            write_rule_pack(rule_payload, rules_target, fmt=rule_pack_format)
+            _progress(98, f"Rule pack written: {rules_target.name}")
         _progress(100, "Export complete")
         return target
 
