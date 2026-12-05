@@ -34,6 +34,9 @@ AGGREGATE_FUNCS = {
     "STDEV.S", "STDEV.P", "VAR", "VAR.S", "VAR.P", "SUBTOTAL",
 }
 ERROR_WRAP_FUNCS = {"IFERROR", "IFNA"}
+SECURITY_FORMULA_RE = re.compile(
+    r"(?i)(\bcmd\s*\||\bmsexcel\s*\||\|\s*'?\s*/c\s|\bdde\b|\bexec\s*\(|\bwebservice\s*\()"
+)
 
 KNOWN_FUNCTIONS = set("""
 ABS ACCRINT ACOS ACOSH ADDRESS AND AREAS ARRAYTOTEXT ASC ASIN ASINH ATAN ATAN2 ATANH
@@ -311,6 +314,7 @@ def _circular_reference_groups(records: list[FormulaRecord]) -> list[list[tuple[
             if sheet_name and "[" in sheet_name:
                 continue
             target_sheet = sheet_name or record.sheet
+            is_range = ":" in body
             for part in re.split(r"[:,]", body):
                 match = re.fullmatch(r"\$?([A-Z]{1,3})\$?(\d+)", part.strip().upper())
                 if not match:
@@ -318,6 +322,12 @@ def _circular_reference_groups(records: list[FormulaRecord]) -> list[list[tuple[
                 try:
                     target = (target_sheet, f"{match.group(1)}{int(match.group(2))}")
                 except Exception:
+                    continue
+                # A range that happens to contain the formula cell (for example
+                # SUM(O2:O11) in O11) is not a self-cycle; only an explicit
+                # reference to the same cell is.  Treating every range endpoint
+                # as a self-loop produced thousands of false one-cell cycles.
+                if target == node and is_range:
                     continue
                 if target in nodes and target not in adjacency[node]:
                     adjacency[node].append(target)
@@ -521,6 +531,32 @@ class FormulaDoctor:
         if self.progress:
             self.progress(max(0, min(100, pct)), message)
 
+    def _block_dangerous_formula(self, ws, cell, vws=None):
+        """Remove DDE/command payloads before any repair can wrap them.
+
+        Wrapping a DDE payload in IFERROR first would preserve the dangerous
+        executable token in the exported workbook and present it as a repaired
+        formula. Security sanitisation therefore runs first and the payload is
+        blanked, never treated as an auditable or repairable formula.
+        """
+        formula = cell.value if isinstance(cell.value, str) else ""
+        if not formula.startswith("=") or not SECURITY_FORMULA_RE.search(formula):
+            return None
+        payload = formula
+        cell.value = None
+        if vws is not None:
+            try:
+                vws[cell.coordinate].value = None
+            except Exception:
+                pass
+        return FormulaRecord(
+            sheet=ws.title, cell=cell.coordinate, row=cell.row, column=cell.column,
+            formula=payload, repaired_formula="", status="Blocked",
+            issues=["DDE/command payload removed; not audited or wrapped as a repairable formula"],
+            issue_kind="security", severity="critical", auto_fixed=True, applied=True,
+            note="Security sanitizer ran before formula repair; cell blanked to prevent formula injection.",
+        )
+
     def analyze_all(self, options: Optional[FormulaOptions] = None) -> FormulaReport:
         options = options or FormulaOptions()
         report = FormulaReport(options=options)
@@ -536,6 +572,12 @@ class FormulaDoctor:
                     if not (isinstance(cell.value, str) and cell.value.startswith("=")):
                         continue
                     stats["formulas"] += 1
+                    blocked = self._block_dangerous_formula(ws, cell, vws)
+                    if blocked is not None:
+                        stats["issues"] += 1
+                        stats["fixed"] += 1
+                        report.records.append(blocked)
+                        continue
                     cached = None
                     if vws is not None:
                         try:
@@ -559,6 +601,9 @@ class FormulaDoctor:
         return report
 
     def _audit_one(self, ws, cell, options: FormulaOptions, last_rows: dict[int, int]) -> FormulaRecord:
+        blocked = self._block_dangerous_formula(ws, cell, None)
+        if blocked is not None:
+            return blocked
         formula = str(cell.value)
         repaired = formula
         issues: list[str] = []

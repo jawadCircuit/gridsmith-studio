@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from openpyxl.utils import get_column_letter
 
-from header_intelligence import compose_header_labels, detect_header_structure
+from header_intelligence import HeaderStructure, compose_header_labels, detect_header_structure
 
 try:
     import ftfy
@@ -38,7 +38,7 @@ except Exception:
     rf_process = None
 
 from formula_doctor import MiniFormulaEvaluator
-from formula_ast import rewrite_same_row_columns
+from formula_ast import rewrite_same_row_column_map, rewrite_same_row_columns
 
 
 MAX_SHEET_CELLS = 3_000_000
@@ -72,7 +72,7 @@ NUMERIC_HINT_RE = re.compile(r"(amount|price|revenue|cost|unit|qty|quantity|sala
 NULL_TOKENS = {
     "nan", "none", "null", "nil", "n/a", "na", "n.a.", "#n/a", "<na>",
     "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity",
-    "undefined", "missing",
+    "undefined", "missing", "tbd", "tba", "maybe", "unknown", "∞",
 }
 EXCEL_ERROR_RE = re.compile(r"^#(?:VALUE!|REF!|DIV/0!|N/A|NAME\?|NULL!|NUM!|SPILL!|CALC!)$", re.I)
 FORMULA_INJECTION_RE = re.compile(
@@ -467,6 +467,7 @@ def parse_numeric(value: Any):
   text = text[1:-1].strip()
  text = re.sub(r"(?i)\b(USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|AED|SAR|BRL|MXN)\b", "", text)
  text = text.replace("$", "").replace("\u20ac", "").replace("\u00a3", "").replace("\u20b9", "").replace("\u00a5", "")
+ text = "".join(ch for ch in text if unicodedata.category(ch) != "Sc")
  text = text.replace("\u00a0", " ").strip()
  unit = ""
  if re.search(r"%|\bpercent\b", text, re.I):
@@ -571,7 +572,7 @@ def robust_parse_date(value, dayfirst=None):
     m = re.match(r"^\s*(\d{1,2})\s*([/.\-])\s*(\d{1,2})\s*\2\s*(\d{2,4})(?:\s+.*)?$", text)
     if m:
         first, second, year_text = int(m.group(1)), int(m.group(3)), int(m.group(4))
-        year = year_text + 2000 if year_text < 100 else year_text
+        year = (2000 + year_text if year_text < 50 else 1900 + year_text) if year_text < 100 else year_text
         ambiguous = bool(first <= 12 and second <= 12 and dayfirst is True)
         if first > 12 and second > 12:
             return None, "", False, True
@@ -894,6 +895,22 @@ class DeepCleaner:
         header_structure = detect_header_structure(ws, vws)
         header_row = header_structure.end_row
         bound_row, bound_col = _used_bounds(ws, vws)
+        # A transposed matrix such as Metric | 2024-01 | 2024-02 can look like a
+        # two-row corporate header band to the generic detector.  Its first row
+        # is the real header; treating it as a title band destroys the periods
+        # and shifts every metric down into the wrong columns.
+        if header_row > 1:
+            first_row = [ws.cell(1, col).value for col in range(1, min(bound_col, 40) + 1)]
+            period_headers = sum(
+                1 for value in first_row[1:]
+                if isinstance(value, str) and _looks_like_date_text(value.strip())
+            )
+            if period_headers >= 2:
+                header_row = 1
+                header_structure = HeaderStructure(
+                    1, 1, header_structure.score,
+                    ["Transposed period header kept as a single row"],
+                )
         if bound_col > MAX_SHEET_COLUMNS:
             raise SheetTooLargeError(
                 f"{ws.title!r} uses {bound_col:,} columns. Gridsmith caps a sheet at "
@@ -924,6 +941,13 @@ class DeepCleaner:
             grid.append(values)
         merged_fills: list[tuple[int, int, int, int, Any]] = []
         skipped_record_merges: list[tuple[int, int, Any]] = []
+        formula_cells: set[tuple[int, int]] = set()
+        formula_columns: set[int] = set()
+        for formula_row in ws.iter_rows(min_row=header_row, max_row=max_row, max_col=max_col):
+            for formula_cell in formula_row:
+                if isinstance(formula_cell.value, str) and formula_cell.value.startswith("="):
+                    formula_cells.add((formula_cell.row, formula_cell.column))
+                    formula_columns.add(formula_cell.column)
         for rng in merged_ranges:
             if rng.max_row < header_row:
                 continue
@@ -937,9 +961,20 @@ class DeepCleaner:
                 if rng.min_row > header_row and width >= 3 and _is_record_identifier(top):
                     skipped_record_merges.append((rng.min_row, rng.min_col, top))
                     continue
+                # Formula cells are real data even when they sit inside a merged
+                # label band.  Never spray a group label over them and never use a
+                # formula as the value to spray.  Blank cells in a formula column
+                # also stay blank so the column keeps its formula structure.
+                if isinstance(top, str) and top.startswith("="):
+                    continue
                 for r in range(max(rng.min_row, header_row), min(rng.max_row, max_row) + 1):
                     for c in range(rng.min_col, min(rng.max_col, max_col) + 1):
-                        grid[r - header_row][c - 1] = top
+                        if (r, c) in formula_cells or c in formula_columns:
+                            continue
+                        target_row = grid[r - header_row]
+                        if not _is_blank(target_row[c - 1]):
+                            continue
+                        target_row[c - 1] = top
                 merged_fills.append((rng.min_row, rng.max_row, rng.min_col, rng.max_col, top))
         raw_header_labels = [value for value in (grid[0] if grid else []) if not _is_blank(value)]
         headers = _dedupe_headers(compose_header_labels(ws, vws, header_structure, max_col))
@@ -990,8 +1025,9 @@ class DeepCleaner:
             structural.append(f"Kept {len(skipped_record_merges)} identifier-only merged row(s) sparse instead of copying the ID")
             for row_number, col, value in skipped_record_merges:
                 self._add_audit(audits, AuditEntry(
-                    ws.title, row_number, col, f"{get_column_letter(col)}{row_number}", "Merged record row", value,
-                    "Kept sparse", "Merged record id not copied across columns", "Structure", "warning",
+                    ws.title, row_number, col, f"{get_column_letter(col)}{row_number}",
+                    "Merged record row", value, "Kept sparse", "Structure", "warning",
+                    "Merged record id not copied across columns",
                 ))
         before_rows = len(before_df)
         nonempty_row_mask = ~before_df.apply(lambda r: all(_is_blank(v) for v in r), axis=1)
@@ -1353,12 +1389,258 @@ class DeepCleaner:
             return df, 0
         return df.drop(index=drop).copy(), len(drop)
 
-    def _realign_shifted_rows(self, ws, df, audits):
-        """Shift an entire record left when its leading cells are blank.
+    @staticmethod
+    def _realign_header_kind(header):
+        text = clean_text(header)
+        if EMAIL_HINT_RE.search(text):
+            return "email"
+        if PHONE_HINT_RE.search(text):
+            return "phone"
+        if re.search(r"(?i)contact(?:[ _-]*(?:raw|detail|info|value))?$", text):
+            return "contact"
+        if re.search(r"(?i)\b(?:hs|hts|tariff|commodity)[ _-]*(?:code|no|num|number)?\b", text):
+            return "sku"
+        if re.search(r"(?i)\b(?:sku|part|item)[ _-]*(?:code|no|num|number)?\b", text):
+            return "sku"
+        if DATE_HINT_RE.search(text):
+            return "date"
+        if STRONG_ID_HINT_RE.search(text) or ID_HINT_RE.search(text):
+            return "id"
+        if re.search(r"(?i)\b(?:party|client|supplier|vendor|customer|company|owner|employee)[ _-]*(?:name|title)?\b", text):
+            return "name"
+        if NAME_HINT_RE.search(text):
+            return "name"
+        if ADDRESS_HINT_RE.search(text):
+            return "notes"
+        if re.search(r"(?i)^(?:unit|uom|measure|unit[ _-]?(?:of[ _-]?measure|type))$", text):
+            return "unit"
+        if NUMERIC_HINT_RE.search(text):
+            if re.search(r"(?i)(?:price|amount|revenue|cost|total|balance|fee|tax|discount|value|unit[ _-]?price)", text):
+                return "currency"
+            return "number"
+        if CATEGORY_HINT_RE.search(text):
+            return "category"
+        if re.search(r"(?i)(?:memo|note|comment|description|remark|audit)", text):
+            return "notes"
+        return "text"
 
-        A row that arrives one or two columns late is moved as a whole, not
-        just its identifier.  That keeps every field under its real header and
-        prevents a phantom trailing column from being created.
+    @staticmethod
+    def _realign_value_kind(value):
+        if _is_blank(value):
+            return ""
+        if isinstance(value, (_dt.datetime, _dt.date)):
+            return "date"
+        if isinstance(value, bool):
+            return "text"
+        if isinstance(value, (int, float)):
+            if not math.isfinite(float(value)):
+                return "junk"
+            return "number"
+        text = clean_text(value)
+        if not text:
+            return ""
+        if text.startswith("="):
+            return "formula"
+        low = text.strip().lower()
+        if null_token(text) or low in {"tbd", "maybe", "unknown", "inf", "nan", "+inf", "-inf", "∞", "#n/a"} or "\u221e" in low:
+            return "junk"
+        if re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
+            return "email"
+        if re.fullmatch(r"0\d{4,9}", text):
+            return "id"
+        if re.fullmatch(r"(?i)(?:sku|hs|hts)[ _-]?[A-Za-z0-9._-]+", text):
+            return "sku"
+        if re.search(r"(?i)\d{1,4}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{2,4})?", text) or re.search(r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", text):
+            parsed, _fmt, _ambiguous, invalid = robust_parse_date(text, None)
+            if parsed is not None or invalid or _looks_like_date_text(text):
+                return "date"
+        if re.match(r"^\s*[+\-(]?\s*\d[\d\s().-]{5,}\s*$", text) and len(re.sub(r"\D", "", text)) >= 7:
+            return "phone"
+        numeric_match = re.fullmatch(r"[\s$£€¥₹৳₦₩₽]*(?:\d[\d\s.,]*)(?:[A-Za-z%]{1,8})?", text)
+        if numeric_match:
+            numeric, unit, percent = parse_numeric(text)
+            if numeric is None:
+                cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Sc")
+                numeric, unit, percent = parse_numeric(cleaned)
+            if numeric is not None:
+                if unit or percent or re.search(r"[$£€¥₹৳₦₩₽]", text) or text.strip()[-1:].isalpha():
+                    return "currency"
+                return "number"
+        if re.fullmatch(r"(?i)(?:kg|g|mg|lb|lbs|oz|ton|tonne|m|cm|mm|km|ft|in|yd|mi|l|ml|gal|liter|litre|pcs?|units?|boxes|box|pack|dozen|hours?|hr|days?)", text):
+            return "unit"
+        if len(text) >= 20 or re.search(r"[;:\n]", text):
+            return "notes"
+        if re.search(r"(?i)(?:inc|ltd|llc|corp|plc|gmbh|co)\b", text) or (" " in text and re.search(r"[A-Za-z]", text)):
+            return "name"
+        if re.fullmatch(r"[A-Za-z][A-Za-z .&-]*", text):
+            return "category"
+        return "text"
+
+    @classmethod
+    def _realign_affinity(cls, value_kind, header_kind):
+        if not value_kind:
+            return 0.0
+        if value_kind == "junk":
+            return 0.0
+        if value_kind == "formula":
+            return 1.0
+        if value_kind == header_kind:
+            return 6.0
+        if header_kind == "contact" and value_kind in ("email", "phone", "contact"):
+            return 6.0
+        if header_kind == "email" and value_kind == "contact":
+            return 4.0
+        if header_kind == "phone" and value_kind == "contact":
+            return 4.0
+        if header_kind == "id" and value_kind == "number":
+            return 4.5
+        if header_kind == "number" and value_kind in ("currency", "number"):
+            return 4.5 if value_kind == "number" else 3.5
+        if header_kind == "currency" and value_kind in ("currency", "number"):
+            return 5.0 if value_kind == "currency" else 3.0
+        if header_kind == "name" and value_kind in ("name", "category"):
+            return 4.5 if value_kind == "name" else 3.0
+        if header_kind == "category" and value_kind in ("category", "name"):
+            return 4.0 if value_kind == "category" else 3.0
+        if header_kind == "notes" and value_kind in ("notes", "text", "name", "category"):
+            return 3.5 if value_kind == "notes" else 1.5
+        if header_kind == "text":
+            return 1.5
+        if value_kind == "email" and header_kind in ("id", "date", "currency", "number"):
+            return -6.0
+        if value_kind in ("currency", "number") and header_kind in ("name", "category", "phone", "email", "notes"):
+            return -4.0
+        if value_kind in ("name", "category") and header_kind in ("date", "currency", "number", "id"):
+            return -3.5
+        if value_kind == "date" and header_kind in ("id", "currency", "number", "phone"):
+            return -4.0
+        if value_kind == "id" and header_kind in ("name", "category", "date"):
+            return -2.0
+        if value_kind == "phone" and header_kind in ("id", "date", "currency", "number"):
+            return -3.0
+        return 0.0
+
+    def _realign_mapping(self, columns, values, id_position):
+        """Return an old->new column mapping using header type signatures."""
+        header_kinds = [self._realign_header_kind(col) for col in columns]
+        rows = []
+        for position, value in enumerate(values, start=1):
+            kind = self._realign_value_kind(value)
+            if kind and kind != "junk":
+                rows.append((position, kind))
+        if not rows:
+            return None
+        id_like = [position for position, kind in rows if kind == "id"]
+        anchors = []
+        if id_like:
+            for position in id_like:
+                targets = [id_position] if self._realign_value_kind(values[id_position - 1]) != "id" else [id_position]
+                for target in targets:
+                    anchors.append((position, target))
+        else:
+            anchor_kind = self._realign_value_kind(values[id_position - 1])
+            if anchor_kind not in ("", "junk"):
+                anchors.append((id_position, id_position))
+        if not anchors:
+            return None
+        id_blank = _is_blank(values[id_position - 1])
+        base_conflicts = sum(
+            1 for position, kind in rows
+            if self._realign_affinity(kind, header_kinds[position - 1]) <= -3.0
+        )
+        best = None
+        seen_anchors = set()
+        for source_position, target_position in anchors:
+            if (source_position, target_position) in seen_anchors:
+                continue
+            seen_anchors.add((source_position, target_position))
+            delta = target_position - source_position
+            n, m = len(rows), len(columns)
+            dp = [[-1e18] * (m + 1) for _ in range(n + 1)]
+            back = [[None] * (m + 1) for _ in range(n + 1)]
+            dp[0][0] = 0.0
+            for j in range(1, m + 1):
+                dp[0][j] = dp[0][j - 1]
+                back[0][j] = ("skip_header", 0, j - 1)
+            for i in range(1, n + 1):
+                source, kind = rows[i - 1]
+                expected = source + delta
+                for j in range(1, m + 1):
+                    options = []
+                    options.append((dp[i][j - 1], ("skip_header", i, j - 1)))
+                    skip_cost = 0.0 if kind == "junk" else -20.0
+                    options.append((dp[i - 1][j] + skip_cost, ("skip_value", i - 1, j)))
+                    match = self._realign_affinity(kind, header_kinds[j - 1])
+                    distance = abs(j - expected)
+                    if distance == 0:
+                        match += 2.0
+                    elif distance == 1:
+                        match += 1.0
+                    elif distance <= 2:
+                        match += 0.25
+                    else:
+                        match -= 0.5
+                    options.append((dp[i - 1][j - 1] + match, ("match", i - 1, j - 1)))
+                    score, trace = max(options, key=lambda item: item[0])
+                    dp[i][j] = score
+                    back[i][j] = trace
+            if dp[n][m] <= -1e17:
+                continue
+            mapping = {}
+            i, j = n, m
+            skipped = 0
+            while i > 0 and j >= 0:
+                trace = back[i][j]
+                if trace is None:
+                    break
+                kind_trace, prev_i, prev_j = trace
+                if kind_trace == "match":
+                    mapping[rows[i - 1][0]] = j
+                    i, j = prev_i, prev_j
+                elif kind_trace == "skip_value":
+                    if rows[i - 1][1] != "junk":
+                        skipped += 1
+                    i, j = prev_i, prev_j
+                else:
+                    i, j = prev_i, prev_j
+            while i > 0:
+                if rows[i - 1][1] != "junk":
+                    skipped += 1
+                i -= 1
+            if skipped or mapping.get(source_position) != target_position:
+                continue
+            moved = sum(1 for source, target in mapping.items() if source != target)
+            if moved == 0:
+                continue
+            candidate_conflicts = sum(
+                1 for source, target in mapping.items()
+                if self._realign_affinity(
+                    self._realign_value_kind(values[source - 1]), header_kinds[target - 1],
+                ) <= -3.0
+            )
+            # A blank identifier plus an identifier-looking value elsewhere is
+            # already strong displacement evidence.  With a present identifier
+            # require the new layout to remove several strong type conflicts.
+            if id_blank:
+                if candidate_conflicts > base_conflicts:
+                    continue
+            else:
+                if base_conflicts < 2 or candidate_conflicts >= base_conflicts:
+                    continue
+            candidate = (base_conflicts - candidate_conflicts, -candidate_conflicts, moved, dp[n][m], mapping)
+            if best is None or candidate[:4] > best[:4]:
+                best = candidate
+        return best[4] if best is not None else None
+
+    def _realign_shifted_rows(self, ws, df, audits):
+        """Align displaced records by header type, inserting gaps for missing fields.
+
+        Prior versions sliced the whole row by a single offset.  A record that
+        was missing one middle field therefore landed every later value under
+        the wrong header (Party_Name in Phone, Contact_Raw in Party_Name, ...).
+        Here each cell is matched to the header whose type signature it fits, so
+        a missing Phone_ZIP leaves a blank gap instead of shifting every field.
+        Formulas follow the same old->new column map.
         """
         if len(df) < 2:
             return df, 0
@@ -1371,37 +1653,38 @@ class DeepCleaner:
         id_position = columns.index(id_col) + 1
         moved = 0
         for idx in df.index:
-            if not _is_blank(df.at[idx, id_col]):
-                continue
-            positions = [pos for pos, col in enumerate(columns, start=1) if not _is_blank(df.at[idx, col])]
-            if not positions:
-                continue
-            first_position = positions[0]
-            offset = first_position - id_position
-            if offset not in (1, 2):
-                continue
-            candidate = clean_text(df.at[idx, columns[first_position - 1]])
-            if not re.fullmatch(r"0\d{4,9}", candidate):
-                continue
             values = [df.at[idx, col] for col in columns]
-            for pos, col in enumerate(columns):
-                new_value = values[pos + offset] if pos + offset < len(values) else None
-                if isinstance(new_value, str) and new_value.startswith("="):
-                    new_value, rewritten = rewrite_same_row_columns(new_value, int(idx), offset, ws.title)
+            if all(_is_blank(value) for value in values):
+                continue
+            mapping = self._realign_mapping(columns, values, id_position)
+            if not mapping:
+                continue
+            new_values = [None] * len(columns)
+            column_map = {source: target for source, target in mapping.items()}
+            for source, target in mapping.items():
+                value = values[source - 1]
+                if isinstance(value, str) and value.startswith("="):
+                    value, rewritten = rewrite_same_row_column_map(value, int(idx), column_map, ws.title)
                     if rewritten:
                         self._add_audit(audits, AuditEntry(
-                            ws.title, int(idx), pos + 1, f"{get_column_letter(pos + 1)}{idx}",
-                            values[pos + offset], new_value, "Shift-aware formula rewrite", "Formula", "info",
-                            f"Moved relative column references left by {offset} to match the realigned row",
+                            ws.title, int(idx), target, f"{get_column_letter(target)}{idx}",
+                            values[source - 1], value, "Shift-aware formula rewrite", "Formula", "info",
+                            "Moved relative column references through the realigned column map",
                         ))
-                df.at[idx, col] = new_value
-            moved += 1
+                new_values[target - 1] = value
+            candidate = next((clean_text(values[source - 1]) for source in mapping if source == id_position or self._realign_value_kind(values[source - 1]) == "id"), "")
+            for position, value in enumerate(new_values, start=1):
+                df.at[idx, columns[position - 1]] = value
+            summary = ", ".join(
+                f"{get_column_letter(source)}->{get_column_letter(target)}"
+                for source, target in sorted(mapping.items()) if source != target
+            )
             self._add_audit(audits, AuditEntry(
                 ws.title, int(idx), id_position, f"{get_column_letter(id_position)}{idx}",
                 "", candidate, "Shifted row realigned", "Structure", "warning",
-                f"Shifted entire row left by {offset} column(s); {candidate} moved from "
-                f"column {get_column_letter(first_position)} to {get_column_letter(id_position)}",
+                f"Re-aligned entire row by header type; {summary}",
             ))
+            moved += 1
         return df, moved
 
 

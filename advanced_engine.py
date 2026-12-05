@@ -18,7 +18,7 @@ from formula_ast import (
     parse_formula, references, rewrite_same_row_columns, symbolic_summary,
 )
 from deep_cleaner import (
-    ID_HINT_RE, _date_evidence_dayfirst, _is_blank, _looks_like_date_text,
+    ID_HINT_RE, NULL_TOKENS, _date_evidence_dayfirst, _is_blank, _looks_like_date_text,
     clean_text, normalize_email, normalize_phone, parse_numeric,
     robust_parse_date,
 )
@@ -315,7 +315,37 @@ def detect_zones(ws, max_zones: int = 40) -> list[Zone]:
     return zones
 
 
-def normalize_zone(ws, zone: Zone, max_rows: int = 2000) -> list[dict[str, Any]]:
+def _zone_clean_value(value: Any, header: str) -> Any:
+    """Normalize a detected-zone cell without changing its row or column."""
+    if isinstance(value, (date, datetime)):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value if math.isfinite(float(value)) else None
+    if not isinstance(value, str):
+        return value
+    text = clean_text(value)
+    if not text:
+        return None
+    if text.startswith("="):
+        return value
+    if text.lower() in NULL_TOKENS or text in {"∞"}:
+        return None
+    if re.fullmatch(r"1900[-/.]0?2[-/.]29", text):
+        return None
+    id_like = bool(_id_header(header)) or bool(re.search(r"(?i)(?:^|_)(?:id|code|sku|zip|postal|phone|account|acct)(?:$|_)", header))
+    if id_like and (re.fullmatch(r"0\d+", text) or re.search(r"[A-Za-z]", text)):
+        return text
+    if _looks_like_date_text(text) and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):
+        parsed, _kind, _dayfirst, _invalid = robust_parse_date(text, None)
+        if parsed is not None:
+            return parsed.isoformat()
+    number, _unit, percent = parse_numeric(text)
+    if number is not None:
+        return number / 100 if percent else number
+    return text
+
+
+def normalize_zone(ws, zone: Zone, max_rows: int = 2000, clean: bool = True) -> list[dict[str, Any]]:
     headers: list[str] = []
     for col in range(zone.min_col, zone.max_col + 1):
         value = ws.cell(zone.header_row, col).value
@@ -328,9 +358,12 @@ def normalize_zone(ws, zone: Zone, max_rows: int = 2000) -> list[dict[str, Any]]
             if not metric:
                 continue
             for offset, col in enumerate(range(zone.min_col + 1, zone.max_col + 1)):
-                value = ws.cell(row, col).value
-                if _is_blank(value):
+                raw_value = ws.cell(row, col).value
+                if _is_blank(raw_value):
                     continue
+                value = _zone_clean_value(raw_value, metric)
+                if clean and value != raw_value and not (isinstance(raw_value, str) and raw_value.startswith("=")):
+                    ws.cell(row, col).value = value
                 rows.append({
                     "Sheet": ws.title,
                     "Zone": zone.index,
@@ -351,7 +384,10 @@ def normalize_zone(ws, zone: Zone, max_rows: int = 2000) -> list[dict[str, Any]]
             }
             has_value = False
             for offset, col in enumerate(range(zone.min_col, zone.max_col + 1)):
-                value = ws.cell(row, col).value
+                raw_value = ws.cell(row, col).value
+                value = _zone_clean_value(raw_value, headers[offset])
+                if clean and value != raw_value and not (isinstance(raw_value, str) and raw_value.startswith("=")):
+                    ws.cell(row, col).value = value
                 if not _is_blank(value):
                     has_value = True
                 record[headers[offset]] = _json_value(value)
@@ -360,7 +396,32 @@ def normalize_zone(ws, zone: Zone, max_rows: int = 2000) -> list[dict[str, Any]]
     return rows
 
 
-def build_zones(workbook, unpivot: bool = False) -> tuple[list[Zone], list[dict[str, Any]], list[str]]:
+def _sync_zone_outcome(outcome, ws, zone: Zone) -> None:
+    """Mirror cleaned zone cells back into the exported sheet frame."""
+    if outcome is None or getattr(outcome, "name", "") != ws.title:
+        return
+    df = getattr(outcome, "after_df", None)
+    if df is None or df.empty:
+        return
+    source_columns = getattr(outcome, "source_columns", {}) or {}
+    display = getattr(outcome, "display_df", None)
+    for header in df.columns:
+        col = source_columns.get(str(header))
+        if col is None or not (zone.min_col <= int(col) <= zone.max_col):
+            continue
+        for idx in df.index:
+            try:
+                row = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if not (zone.min_row <= row <= zone.max_row):
+                continue
+            value = ws.cell(row, int(col)).value
+            df.at[idx, header] = value
+            if display is not None and idx in display.index and header in display.columns:
+                display.at[idx, header] = value
+
+def build_zones(workbook, unpivot: bool = False, clean_report=None) -> tuple[list[Zone], list[dict[str, Any]], list[str]]:
     zones: list[Zone] = []
     normalized: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -370,8 +431,12 @@ def build_zones(workbook, unpivot: bool = False) -> tuple[list[Zone], list[dict[
             zone.index = len(zones) + 1
             zone.sheet = ws.title
             zones.append(zone)
+            zone_rows = normalize_zone(ws, zone, clean=True)
+            if clean_report is not None:
+                for outcome in getattr(clean_report, "outcomes", []) or []:
+                    _sync_zone_outcome(outcome, ws, zone)
             if unpivot:
-                normalized.extend(normalize_zone(ws, zone))
+                normalized.extend(zone_rows)
         if len(zones) > 80:
             notes.append("Zone detection capped at 80 zones; review Table_Zones.")
             break
@@ -422,7 +487,11 @@ def _date_patterns(value: Any) -> tuple[str, int, int, int, bool]:
 def analyze_locale_columns(report, day_first: Optional[str] = None, pivot: int = 1950) -> LocaleReport:
     result = LocaleReport()
     for outcome in getattr(report, "outcomes", []) or []:
-        df = outcome.after_df
+        # Locale evidence is diagnostic: inspect the values before cleanup so a
+        # normalized ISO date does not erase what the source actually said.
+        df = getattr(outcome, "before_display_df", None)
+        if df is None or len(df) == 0:
+            df = outcome.after_df
         if df is None or len(df) == 0:
             continue
         for position, column in enumerate(df.columns, start=1):
@@ -435,6 +504,7 @@ def analyze_locale_columns(report, day_first: Optional[str] = None, pivot: int =
             if not header_is_date and text_date_evidence == 0:
                 continue
             iso = dmy = mdy = ambiguous = serial = 0
+            strong_dmy = strong_mdy = 0
             warnings: list[str] = []
             ambiguous_values: list[str] = []
             suggestions: list[str] = []
@@ -456,8 +526,12 @@ def analyze_locale_columns(report, day_first: Optional[str] = None, pivot: int =
                     continue
                 if kind == "dmy":
                     dmy += 1
+                    if day > 12 and two_digit:
+                        strong_dmy += 1
                 elif kind == "mdy":
                     mdy += 1
+                    if day > 12 and two_digit:
+                        strong_mdy += 1
                 elif kind == "ambiguous":
                     ambiguous += 1
                     ambiguous_values.append(_text(value))
@@ -480,6 +554,14 @@ def analyze_locale_columns(report, day_first: Optional[str] = None, pivot: int =
             elif mdy > dmy and mdy >= max(1, int(0.15 * date_count)):
                 decision = "MDY"
                 confidence = min(0.99, 0.55 + mdy / max(1, dmy + mdy) * 0.40)
+            elif strong_mdy and not strong_dmy:
+                decision = "MDY"
+                confidence = 0.68
+                warnings.append("Unambiguous day > 12 evidence fixes month-first order even though most values are ambiguous.")
+            elif strong_dmy and not strong_mdy:
+                decision = "DMY"
+                confidence = 0.68
+                warnings.append("Unambiguous day > 12 evidence fixes day-first order even though most values are ambiguous.")
             elif iso and not (dmy or mdy or ambiguous):
                 decision = "ISO"
                 confidence = 0.98 if iso == date_count else min(0.97, 0.90 + iso / max(1, date_count) * 0.06)
@@ -563,8 +645,8 @@ def _phone_digits(value: Any) -> str:
     return digits
 
 
-TRANSACTION_ID_RE = re.compile(r"(?i)(?:invoice|order|transaction|line|ticket|payment|receipt|shipment|batch|item|record|serial|sku|product|project|case|claim|policy)\W*(?:id|no|num|number|code)?")
-ENTITY_ID_RE = re.compile(r"(?i)(?:(?:customer|client|vendor|supplier|employee|contact|person|member|account|party|org|entity|company)\s*(?:id|no|num|number|code)\b|\b(?:tax|vat|gst|pan|tin|nid|ssn)\b)")
+TRANSACTION_ID_RE = re.compile(r"(?i)(?:invoice|order|transaction|line|ticket|payment|receipt|shipment|batch|item|record|serial|sku|product|project|case|claim|policy)[\W_]*(?:id|no|num|number|code)?")
+ENTITY_ID_RE = re.compile(r"(?i)(?:(?:customer|client|vendor|supplier|employee|contact|person|member|account|acct|party|org|entity|company)[\W_]*(?:id|no|num|number|code)\b|\b(?:tax|vat|gst|pan|tin|nid|ssn)\b)")
 
 
 def _entity_id_header(header: str) -> bool:
@@ -586,8 +668,11 @@ def _normalized_key(value: Any, header: str) -> tuple[str, str]:
     if re.search(r"phone|mobile|tel|fax", lowered):
         digits = _phone_digits(text)
         return "phone", digits
+    normalized_header = re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
     if re.search(r"\b(tax|vat|gst|pan|tin|nid|ssn)\b", lowered):
         return "tax", re.sub(r"[\s\-/.]", "", text).upper()
+    if re.search(r"(?:^|_)(?:acct|account)(?:_|$)", normalized_header):
+        return "acct_code", re.sub(r"[\s\-/.]", "", text).upper()
     if _entity_id_header(header):
         return "id", re.sub(r"[\s\-/.]", "", text).upper()
     if re.search(r"name|contact|entity|customer|vendor|supplier|employee", lowered):
@@ -816,20 +901,57 @@ def build_entities(report, name_threshold: float = 0.93) -> EntityReport:
                         result.review_cells.add(cell)
                 result.review_columns.add(f"{member_rows[0].sheet}::{header}")
         kinds = set()
+        best_key = ""
+        best_priority = 99
+        priority = {"acct_code": 0, "id": 1, "tax": 2, "email": 3, "phone": 4, "name": 5}
         for row in member_rows:
             for header, value in row.values.items():
-                kind, _key = _normalized_key(value, header)
-                if kind:
-                    kinds.add(kind)
-        signal_label = "exact identifier" if kinds & {"email", "phone", "tax", "id"} else "name similarity"
+                kind, value_key = _normalized_key(value, header)
+                if not kind or not value_key:
+                    continue
+                kinds.add(kind)
+                if priority.get(kind, 90) < best_priority:
+                    best_priority = priority.get(kind, 90)
+                    best_key = f"{kind}:{value_key}"
+        signal_label = "exact identifier" if kinds & {"acct_code", "id", "email", "phone", "tax"} else "name similarity"
         status = "Quarantine" if conflicts else "Merge candidate"
-        first = member_rows[0]
-        key = next((f"{_normalized_key(v, h)[0]}:{_normalized_key(v, h)[1]}" for h, v in first.values.items() if _normalized_key(v, h)[1]), f"group {group_number}")
+        key = best_key or f"group {group_number}"
+        # Report only the cells that actually supplied matching evidence or a
+        # conflict, not every populated cell in every member row.
+        evidence_cells: list[str] = []
+        seen_evidence: set[str] = set()
+        for header in headers:
+            key_members: dict[str, list[str]] = {}
+            for row in member_rows:
+                value = row.values.get(header)
+                kind, value_key = _normalized_key(value, header)
+                cell = row.cells.get(header)
+                if kind and value_key and cell:
+                    key_members.setdefault(f"{kind}:{value_key}", []).append(cell)
+            for matched in key_members.values():
+                if len(matched) < 2:
+                    continue
+                for cell in matched:
+                    if cell not in seen_evidence:
+                        seen_evidence.add(cell)
+                        evidence_cells.append(cell)
+        for cell in conflict_cells:
+            if cell not in seen_evidence:
+                seen_evidence.add(cell)
+                evidence_cells.append(cell)
+        if not evidence_cells and signal_label == "name similarity":
+            for row in member_rows:
+                for header, value in row.values.items():
+                    if re.search(r"name|contact|entity|customer|vendor|supplier|employee", str(header), re.I) and not _is_blank(value):
+                        cell = row.cells.get(header)
+                        if cell and cell not in seen_evidence:
+                            seen_evidence.add(cell)
+                            evidence_cells.append(cell)
         confidence = 0.95 if signal_label == "exact identifier" else 0.88
         result.groups.append(EntityFinding(
             group_number, key, signal_label,
             [f"{row.sheet}!{row.row}" for row in member_rows],
-            [cell for row in member_rows for cell in row.cells.values()],
+            evidence_cells,
             status, conflicts, confidence,
             "Conflicting nonblank values were quarantined; no silent overwrite." if conflicts else "Exact normalized values can be merged after user approval.",
         ))
@@ -856,6 +978,10 @@ def build_forensics(workbook, report, formula_report=None) -> tuple[list[Forensi
         if df is None or len(df) == 0:
             continue
         numeric_columns = _numeric_columns(df)
+        # after_df keeps the original spreadsheet index labels, but rows above a
+        # finding may have been removed or realigned.  Report the coordinate in
+        # the cleaned sheet, which is what the user sees in the exported view.
+        row_positions = {int(index): position + 2 for position, index in enumerate(df.index)}
         total_rows: list[int] = []
         for index in df.index:
             for column in df.columns:
@@ -868,7 +994,7 @@ def build_forensics(workbook, report, formula_report=None) -> tuple[list[Forensi
             total_seen += 1
             if total_seen > 1:
                 findings.append(ForensicFinding(
-                    outcome.name, f"{_cell_ref(row, 1)}", "subtotal_double_count", "warning",
+                    outcome.name, f"{_cell_ref(row_positions.get(row, row), 1)}", "subtotal_double_count", "warning",
                     "More than one total/roll-up row was found; later totals may include earlier subtotals.", None,
                     "Exclude all total rows from the raw-data range or use SUBTOTAL with the correct scope.",
                 ))
@@ -895,7 +1021,7 @@ def build_forensics(workbook, report, formula_report=None) -> tuple[list[Forensi
                 tolerance = max(0.01, abs(expected) * 0.001)
                 if abs(total_value - expected) > tolerance:
                     findings.append(ForensicFinding(
-                        outcome.name, f"{_cell_ref(row, list(df.columns).index(column) + 1)}",
+                        outcome.name, f"{_cell_ref(row_positions.get(row, row), list(df.columns).index(column) + 1)}",
                         "total_mismatch", "warning",
                         f"Total {total_value:,.4f} does not match the sum of the preceding {len(numbers)} numeric row(s) ({expected:,.4f}).",
                         total_value,
@@ -910,21 +1036,21 @@ def build_forensics(workbook, report, formula_report=None) -> tuple[list[Forensi
                 text = _text(value)
                 if text.startswith("0") and bool(re.fullmatch(r"0\d+", text)) and id_like:
                     findings.append(ForensicFinding(
-                        outcome.name, _cell_ref(int(row), position), "leading_zero_risk", "info",
+                        outcome.name, _cell_ref(row_positions.get(int(row), int(row)), position), "leading_zero_risk", "info",
                         "Identifier-like value begins with zero; keep the column as text so the zeros are not stripped.",
                         value, "Store as text and preserve the leading zeroes.",
                     ))
                     break
                 if isinstance(value, float) and abs(value) > 1e15:
                     findings.append(ForensicFinding(
-                        outcome.name, _cell_ref(int(row), position), "precision_loss", "critical",
+                        outcome.name, _cell_ref(row_positions.get(int(row), int(row)), position), "precision_loss", "critical",
                         "Numeric value is beyond the reliable 15-digit range; the displayed last digits may already be wrong.",
                         value, "Store money/IDs as exact text or Decimal, not float.",
                     ))
                     break
                 if text and text.isdigit() and len(text) > 15 and not id_like:
                     findings.append(ForensicFinding(
-                        outcome.name, _cell_ref(int(row), position), "precision_loss", "warning",
+                        outcome.name, _cell_ref(row_positions.get(int(row), int(row)), position), "precision_loss", "warning",
                         "Integer-like value has more than 15 digits; Excel may round the last digits.",
                         value, "Store as text if the digits are identifiers, otherwise verify precision.",
                     ))
@@ -967,6 +1093,16 @@ def build_forensics(workbook, report, formula_report=None) -> tuple[list[Forensi
                 threats.append(HiddenThreat(
                     sorted(hidden_names)[0], group[0].split("!", 1)[-1], "hidden_cycle", "warning",
                     "Circular reference group touches a hidden/very-hidden sheet.", " -> ".join(group[:8]),
+                ))
+    # Sanitized formula payloads are blanked before repair; retain the security
+    # evidence in the threat report instead of silently dropping it.
+    if formula_report is not None:
+        for record in getattr(formula_report, "records", []) or []:
+            if getattr(record, "issue_kind", "") == "security":
+                threats.append(HiddenThreat(
+                    record.sheet, record.cell, "dde_command", "critical",
+                    "DDE/command payload was removed before formula repair.",
+                    str(getattr(record, "formula", ""))[:500],
                 ))
     # DDE on all sheets, not only hidden tabs.
     for ws in workbook.worksheets:
@@ -1027,7 +1163,7 @@ class _NoReport:
 
 def run_advanced(workbook, clean_report, formula_report=None, options=None, unpivot: bool = False, day_first: Optional[str] = None) -> AdvancedReport:
     report = AdvancedReport()
-    zones, normalized, notes = build_zones(workbook, unpivot=unpivot)
+    zones, normalized, notes = build_zones(workbook, unpivot=unpivot, clean_report=clean_report)
     report.zones = zones
     report.normalized_rows = normalized
     report.notes.extend(notes)

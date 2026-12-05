@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -16,9 +18,9 @@ if str(ROOT) not in sys.path:
 from openpyxl import Workbook, load_workbook
 
 from advanced_engine import (
-    ProposalGuard, _date_patterns, analyze_locale_columns, build_entities, build_zones,
-    deterministic_diff, replay_rule_pack, rule_pack_payload, run_advanced,
-    verify_rule_pack, write_rule_pack,
+    ProposalGuard, Zone, _date_patterns, _normalized_key, analyze_locale_columns,
+    build_entities, build_forensics, build_zones, deterministic_diff, normalize_zone,
+    replay_rule_pack, rule_pack_payload, run_advanced, verify_rule_pack, write_rule_pack,
 )
 from analyzer import DataAnalyzer
 from deep_cleaner import CleanOptions, DeepCleaner, _looks_like_date_text, parse_numeric, robust_parse_date
@@ -220,6 +222,168 @@ class AdvancedReportTests(unittest.TestCase):
         zones, rows, _notes = build_zones(wb, unpivot=True)
         self.assertTrue(any(zone.orientation == "transposed" for zone in zones))
         self.assertEqual(len(rows), 6)
+
+
+class ReportedRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="gridsmith_regression_")
+        self.addCleanup(self.tmp.cleanup)
+
+    def _clean(self, wb):
+        path = Path(self.tmp.name) / "regression.xlsx"
+        wb.save(path)
+        wb2, values = _load_pair(path)
+        formula_report = FormulaDoctor(wb2, values).analyze_all(FormulaOptions())
+        report = DeepCleaner(wb2, values, CleanOptions()).run()
+        return wb2, values, formula_report, report
+
+    def test_shifted_row_uses_type_signatures_not_a_blind_offset(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Shift"
+        ws.append(["Account_Code", "Phone", "Party_Name", "Contact_Raw", "Tax_ID",
+                   "Invoice_Date", "Quantity", "Unit_Price", "Total", "Audit_Memo"])
+        ws.append(["001000", "555-0100", "ALPHA", "a@x.test", "TAX-1", "2024-01-01", 1, 10, 10, "ok"])
+        ws.append(["001012", None, "ACME LTD", "ops@acme.test", "TAX-2", "2024-02-03", 5, 98.4, 492, "missing phone"])
+        ws.append(["001013", "555-0103", "BETA", "b@x.test", "TAX-3", "2024-03-01", 2, 20, 40, "ok"])
+        _wb, _values, _fr, report = self._clean(wb)
+        row = report.outcomes[0].after_df.loc[3]
+        self.assertEqual(row["Account_Code"], "001012")
+        self.assertTrue(pd.isna(row["Phone"]))
+        self.assertEqual(row["Party_Name"], "ACME LTD")
+        self.assertEqual(row["Contact_Raw"], "ops@acme.test")
+        self.assertEqual(row["Audit_Memo"], "missing phone")
+
+    def test_merged_label_preserves_formulas_and_range_self_is_not_a_cycle(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Merge"
+        ws.append([f"C{i}" for i in range(1, 21)])
+        for column in range(1, 21):
+            ws.cell(2, column, column * 10)
+        ws.merge_cells("B2:J2")
+        ws["B2"] = "Group label"
+        formulas = [f"=SUM(A2:A2)+{column}" for column in range(14, 21)]
+        for offset, column in enumerate(range(14, 21)):
+            ws.cell(2, column, formulas[offset])
+        wb2, _values, _fr, _report = self._clean(wb)
+        self.assertEqual([wb2["Merge"].cell(2, c).value for c in range(14, 21)], formulas)
+
+        cycle_wb = Workbook()
+        cycle = cycle_wb.active
+        cycle.title = "Cycle"
+        for row in range(2, 12):
+            cycle.cell(row, 15, row)
+        cycle["O11"] = "=SUM(O2:O11)"
+        cycle["P11"] = "=O11+1"
+        cycle["Q11"] = "=P11+1"
+        cycle["O11"] = "=Q11+1"
+        report = FormulaDoctor(cycle_wb).analyze_all(FormulaOptions())
+        self.assertEqual(report.circular_groups, 1)
+        one_cell = [r for r in report.records if "1 cell cycle" in r.issue_text()]
+        self.assertEqual(one_cell, [])
+        self.assertEqual(len([r for r in report.records if r.issue_kind == "circular"]), 3)
+
+    def test_detected_zones_are_cleaned_without_changing_formula_rows(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Zones"
+        ws["A1"] = "Metric"
+        ws["B1"] = "P1"
+        raw = ["€98.400,25", "৳14,250,000", "TBD", "inf", "NaN", "∞", "MAYBE", "1900-02-29"]
+        for offset, value in enumerate(raw, start=2):
+            ws.cell(offset, 2, value)
+        ws["C2"] = "=SUM(C3:F3)"
+        zone = Zone("Zones", 1, 1, 1, 10, 3, 1, "table", "table")
+        rows = normalize_zone(ws, zone)
+        self.assertEqual(ws["B2"].value, 98400.25)
+        self.assertEqual(ws["B3"].value, 14250000.0)
+        self.assertTrue(all(ws.cell(row, 2).value is None for row in range(4, 10)))
+        self.assertEqual(ws["C2"].value, "=SUM(C3:F3)")
+        self.assertTrue(rows)
+
+    def test_locale_two_digit_day_and_account_code_entity_mapping(self):
+        dates = pd.DataFrame({"Settle_Date": ["12/31/99"] + ["01/02/99"] * 8}, index=range(2, 11))
+        locale = analyze_locale_columns(SimpleNamespace(outcomes=[
+            SimpleNamespace(name="S", after_df=dates, profiles={}),
+        ]))
+        settle = next(column for column in locale.columns if column.column == "Settle_Date")
+        self.assertEqual(settle.decision, "MDY")
+        self.assertEqual(settle.mdy, 1)
+        self.assertGreaterEqual(settle.ambiguous, 1)
+
+        self.assertEqual(_normalized_key("0012345", "Account_Code"), ("acct_code", "0012345"))
+        entities_df = pd.DataFrame({
+            "Account_Code": ["0012345", "0012345"],
+            "Name": ["ALPHA", "BETA"],
+            "Tax_ID": ["T1", "T2"],
+        }, index=[2, 3])
+        entity_report = build_entities(SimpleNamespace(outcomes=[
+            SimpleNamespace(name="E", after_df=entities_df, profiles={}),
+        ]))
+        group = entity_report.groups[0]
+        self.assertEqual(group.key, "acct_code:0012345")
+        self.assertNotIn("E!B2", group.cells)
+        self.assertTrue({"E!A2", "E!A3"} <= set(group.cells))
+
+    def test_forensics_and_merged_record_audit_use_cleaned_coordinates_and_fields(self):
+        frame = pd.DataFrame({"Account Code": ["1000", "1001", "0012345"], "Amount": [1, 2, 3]}, index=[2, 3, 10])
+        report = SimpleNamespace(outcomes=[SimpleNamespace(name="S", after_df=frame, profiles={}, audits=[])])
+        workbook = Workbook()
+        workbook.active.title = "S"
+        findings, _threats = build_forensics(workbook, report)
+        zero = next(finding for finding in findings if finding.kind == "leading_zero_risk")
+        self.assertEqual(zero.cell, "A4")
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "M"
+        ws.append(["ID", "A", "B", "C"])
+        ws.merge_cells("A2:D2")
+        ws["A2"] = "0012345"
+        ws.append(["0012346", 1, 2, 3])
+        _wb, _values, _fr, clean_report = self._clean(wb)
+        audit = next(item for item in clean_report.outcomes[0].audits if item.action == "Kept sparse")
+        self.assertEqual(audit.category, "Structure")
+        self.assertEqual(audit.severity, "warning")
+        self.assertEqual(audit.note, "Merged record id not copied across columns")
+
+    def test_dde_payload_is_blocked_before_formula_repair(self):
+        wb = Workbook()
+        ws = wb.active
+        ws["A1"] = "=cmd|\' /C calc\'!A0"
+        ws["B1"] = "=1/0"
+        report = FormulaDoctor(wb).analyze_all(FormulaOptions())
+        self.assertIsNone(ws["A1"].value)
+        blocked = next(record for record in report.records if record.cell == "A1")
+        self.assertEqual(blocked.issue_kind, "security")
+        self.assertNotIn("IFERROR", blocked.repaired_formula)
+        self.assertEqual(blocked.status, "Blocked")
+
+    def test_secondary_transposed_zone_exports_cleaned_values_and_formula(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Sales"
+        ws.append(["Account_Code", "Amount"])
+        ws.append(["001000", 10])
+        matrix = wb.create_sheet("Multi_Table_Transpose_Proof")
+        matrix.append(["Metric", "2024-01", "2024-02"])
+        matrix.append(["Raw", "€98.400,25", "৳14,250,000"])
+        matrix.append(["Flags", "TBD", "MAYBE"])
+        matrix.append(["Bad", "inf", "1900-02-29"])
+        matrix["D2"] = "=SUM(C3:F3)"
+        wb2, values, fr, report = self._clean(wb)
+        advanced = run_advanced(wb2, report, fr, None, unpivot=True)
+        target = Path(self.tmp.name) / "transposed_out.xlsx"
+        WorkbookExporter().export(target, report, DataAnalyzer().analyze(report, fr), fr, advanced=advanced)
+        exported = load_workbook(target, data_only=False)
+        sheet = exported["Multi_Table_Transpose_Proof"]
+        self.assertEqual([sheet.cell(1, c).value for c in range(1, 4)], ["Metric", "2024-01", "2024-02"])
+        self.assertEqual(sheet["B2"].value, 98400.25)
+        self.assertEqual(sheet["C2"].value, 14250000)
+        self.assertEqual(sheet["D2"].value, "=SUM(C3:F3)")
+        self.assertIsNone(sheet["C4"].value)
+        exported.close()
 
 
 if __name__ == "__main__":

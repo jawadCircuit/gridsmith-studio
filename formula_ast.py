@@ -616,6 +616,26 @@ def rewrite_same_row_columns(formula: str, row: int, offset: int, sheet: str = "
     """Shift relative column references on one row left by offset."""
     if offset == 0 or not isinstance(formula, str) or not formula.startswith("="):
         return formula, 0
+    return _rewrite_same_row_refs(formula, row, lambda col: col - offset, sheet)
+
+
+def rewrite_same_row_column_map(
+    formula: str, row: int, column_map: dict[int, int], sheet: str = "",
+) -> tuple[str, int]:
+    """Remap relative column references on one row through a column map.
+
+    Unlike :func:`rewrite_same_row_columns`, this supports non-uniform row
+    realignment where a missing middle field creates a gap in the record.
+    Absolute column references stay untouched, matching Excel fill semantics.
+    """
+    if not column_map or not isinstance(formula, str) or not formula.startswith("="):
+        return formula, 0
+    return _rewrite_same_row_refs(formula, row, lambda col: column_map.get(col, col), sheet)
+
+
+def _rewrite_same_row_refs(formula: str, row: int, remap, sheet: str = "") -> tuple[str, int]:
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return formula, 0
     try:
         tree = parse_formula(formula)
     except FormulaParseError:
@@ -631,8 +651,8 @@ def rewrite_same_row_columns(formula: str, row: int, offset: int, sheet: str = "
             target = ref.sheet.strip("'").replace("''", "'")
             if target and sheet and target.casefold() != sheet.casefold():
                 continue
-        new_col = ref.col - offset
-        if new_col < 1:
+        new_col = remap(ref.col)
+        if new_col is None or new_col < 1 or new_col == ref.col:
             continue
         match = _PART_RE.fullmatch(ref.raw)
         if not match:
@@ -748,6 +768,6 @@ def symbolic_summary(findings: Iterable[FormulaFinding]) -> dict[str, int]:
 __all__ = [
     "FormulaFinding", "FormulaParseError", "Ref", "Range", "Function", "Binary",
     "Literal", "parse_formula", "references", "walk", "analyze_formula",
-    "rewrite_same_row_columns", "cycle_blast_radius", "symbolic_summary",
+    "rewrite_same_row_columns", "rewrite_same_row_column_map", "cycle_blast_radius", "symbolic_summary",
     "EXACT_INTEGER_LIMIT",
 ]
